@@ -9,6 +9,7 @@ import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/Pau
 import {ICredentialDefinitionRegistry} from "../interfaces/ICredentialDefinitionRegistry.sol";
 import {ISchemaRegistry} from "../interfaces/ISchemaRegistry.sol";
 import {IOrganizationRegistry} from "../interfaces/IOrganizationRegistry.sol";
+import {ISchemaCredDefOracle} from "../interfaces/ISchemaCredDefOracle.sol";
 
 /// @title CredentialDefinitionRegistry
 /// @notice Binds a schema to a specific issuer key + policy. Only members of the schema's
@@ -47,7 +48,9 @@ contract CredentialDefinitionRegistry is
         // ax/ay as uint256 lets the verifier compare directly against
         // `publicSignals[3]/[4]` without coordinate decoding.
         mapping(bytes32 => IssuerZkPubKey) issuerZkPubKeys;
-        uint256[46] __gap;
+        // Per-schema writer allowlist. address(0) => only each schema's own org.
+        ISchemaCredDefOracle oracle;
+        uint256[45] __gap;
     }
 
     bytes32 private constant CREDDEF_STORAGE_SLOT =
@@ -92,6 +95,35 @@ contract CredentialDefinitionRegistry is
         uint256 issuerZkPubKeyAx,
         uint256 issuerZkPubKeyAy
     ) external override whenNotPaused {
+        _register(bytes32(0), credDefId, schemaId, issuerPubKey, policyMask, uri, issuerZkPubKeyAx, issuerZkPubKeyAy);
+    }
+
+    /// @inheritdoc ICredentialDefinitionRegistry
+    function registerCredentialDefinitionAs(
+        bytes32 issuerOrg,
+        bytes32 credDefId,
+        bytes32 schemaId,
+        bytes calldata issuerPubKey,
+        uint8 policyMask,
+        string calldata uri,
+        uint256 issuerZkPubKeyAx,
+        uint256 issuerZkPubKeyAy
+    ) external override whenNotPaused {
+        if (issuerOrg == bytes32(0)) revert ZeroIssuerOrg();
+        _register(issuerOrg, credDefId, schemaId, issuerPubKey, policyMask, uri, issuerZkPubKeyAx, issuerZkPubKeyAy);
+    }
+
+    /// @dev `issuerOrgParam == 0` selects the schema's owning org (legacy path).
+    function _register(
+        bytes32 issuerOrgParam,
+        bytes32 credDefId,
+        bytes32 schemaId,
+        bytes calldata issuerPubKey,
+        uint8 policyMask,
+        string calldata uri,
+        uint256 issuerZkPubKeyAx,
+        uint256 issuerZkPubKeyAy
+    ) private {
         if (credDefId == bytes32(0)) revert ZeroCredDefId();
         if (issuerPubKey.length == 0 || issuerPubKey.length > MAX_ISSUER_PUBKEY_LENGTH) {
             revert EmptyIssuerPubKey();
@@ -103,11 +135,23 @@ contract CredentialDefinitionRegistry is
         if (!s.schemaRegistry.isActive(schemaId)) revert SchemaNotActive(schemaId);
 
         ISchemaRegistry.Schema memory sc = s.schemaRegistry.getSchema(schemaId);
-        if (!s.orgRegistry.isApprovedAndActive(sc.issuerOrg)) {
-            revert IssuerOrgNotApprovedOrActive(sc.issuerOrg);
+        bytes32 issuerOrg = issuerOrgParam == bytes32(0) ? sc.issuerOrg : issuerOrgParam;
+
+        if (!s.orgRegistry.isApprovedAndActive(issuerOrg)) {
+            revert IssuerOrgNotApprovedOrActive(issuerOrg);
         }
-        if (!s.orgRegistry.isMember(sc.issuerOrg, msg.sender)) {
-            revert NotIssuerOrgMember(sc.issuerOrg, msg.sender);
+        if (!s.orgRegistry.isMember(issuerOrg, msg.sender)) {
+            revert NotIssuerOrgMember(issuerOrg, msg.sender);
+        }
+        // Owner org may always write; any other org must be approved+active and
+        // allowlisted by the schema owner. Blocks new cred-defs only.
+        if (issuerOrg != sc.issuerOrg) {
+            if (!s.orgRegistry.isApprovedAndActive(sc.issuerOrg)) {
+                revert IssuerOrgNotApprovedOrActive(sc.issuerOrg);
+            }
+            if (address(s.oracle) == address(0) || !s.oracle.isApprovedWriter(schemaId, issuerOrg)) {
+                revert WriterNotApproved(schemaId, issuerOrg);
+            }
         }
 
         // Tier 2 BabyJubjub key validation. The gating is policyMask-driven so
@@ -136,14 +180,14 @@ contract CredentialDefinitionRegistry is
 
         s.credDefs[credDefId] = CredentialDefinition({
             schemaId: schemaId,
-            issuerOrg: sc.issuerOrg,
+            issuerOrg: issuerOrg,
             issuerPubKey: issuerPubKey,
             policyMask: policyMask,
             createdAt: uint64(block.timestamp),
             deprecated: false,
             uri: uri
         });
-        emit CredentialDefinitionRegistered(credDefId, schemaId, sc.issuerOrg, policyMask);
+        emit CredentialDefinitionRegistered(credDefId, schemaId, issuerOrg, policyMask);
 
         if (wantsZk) {
             s.issuerZkPubKeys[credDefId] = IssuerZkPubKey({
@@ -229,6 +273,15 @@ contract CredentialDefinitionRegistry is
     function setOrgRegistry(address newOrgRegistry) external onlyRole(CONFIG_ROLE) {
         require(newOrgRegistry != address(0), "ZeroAddr");
         _cdStorage().orgRegistry = IOrganizationRegistry(newOrgRegistry);
+    }
+
+    function oracle() external view returns (ISchemaCredDefOracle) {
+        return _cdStorage().oracle;
+    }
+
+    /// @notice address(0) disables delegated writers (only each schema's own org).
+    function setOracle(address newOracle) external onlyRole(CONFIG_ROLE) {
+        _cdStorage().oracle = ISchemaCredDefOracle(newOracle);
     }
 
     // ──────────────────────────────────────────────────────────────────

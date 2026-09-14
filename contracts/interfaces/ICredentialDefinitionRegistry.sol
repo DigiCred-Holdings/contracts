@@ -56,6 +56,11 @@ interface ICredentialDefinitionRegistry {
     error EmptyIssuerPubKey();
     error InvalidPolicyMask(uint8 mask);
     error ZeroCredDefId();
+    error ZeroIssuerOrg();
+    /// @dev The issuer org is neither the schema's owning org nor an org the
+    ///      schema owner has allowlisted (via the SchemaCredDefOracle) to write
+    ///      cred-defs against this schema.
+    error WriterNotApproved(bytes32 schemaId, bytes32 orgId);
     /// @dev Mode A credDef registered with a non-zero BabyJubjub key (would be
     ///      stored but never used — likely a misconfiguration the caller wants
     ///      to know about).
@@ -94,6 +99,27 @@ interface ICredentialDefinitionRegistry {
     ///                          MUST be `0` otherwise.
     /// @param issuerZkPubKeyAy  BabyJubjub Ay, same gating as Ax.
     function registerCredentialDefinition(
+        bytes32 credDefId,
+        bytes32 schemaId,
+        bytes calldata issuerPubKey,
+        uint8 policyMask,
+        string calldata uri,
+        uint256 issuerZkPubKeyAx,
+        uint256 issuerZkPubKeyAy
+    ) external;
+
+    /// @notice Register a credential definition on behalf of `issuerOrg` — used
+    ///         when the issuer is NOT the schema's owning org. The caller must be
+    ///         a member of `issuerOrg`, `issuerOrg` must be approved+active, and
+    ///         it must be authorized to write against `schemaId` (it is either the
+    ///         schema's owning org, or allowlisted by the schema owner in the
+    ///         `SchemaCredDefOracle`). The resulting cred-def is owned by
+    ///         `issuerOrg` (not the schema owner).
+    /// @dev The parameterless-org `registerCredentialDefinition` above is
+    ///      equivalent to calling this with `issuerOrg = schema.issuerOrg`.
+    /// @param issuerOrg The org that will own this cred-def and whose key issues it.
+    function registerCredentialDefinitionAs(
+        bytes32 issuerOrg,
         bytes32 credDefId,
         bytes32 schemaId,
         bytes calldata issuerPubKey,

@@ -9,6 +9,7 @@ import {
   MerkleStateRegistry,
   Halo2VerifierRegistry,
   AnonCredsStatusRegistry,
+  SchemaCredDefOracle,
   MockHalo2Verifier,
   MockGatedContract,
 } from "../../typechain-types";
@@ -27,6 +28,7 @@ export interface DeployedSystem {
   merkleStateRegistry: MerkleStateRegistry;
   verifierRegistry: Halo2VerifierRegistry;
   anonCredsStatusRegistry: AnonCredsStatusRegistry;
+  schemaCredDefOracle: SchemaCredDefOracle;
 }
 
 export async function deploySystem(): Promise<DeployedSystem> {
@@ -93,6 +95,15 @@ export async function deploySystem(): Promise<DeployedSystem> {
   )) as unknown as AnonCredsStatusRegistry;
   await anonCredsStatusRegistry.waitForDeployment();
 
+  const OracleFactory = await ethers.getContractFactory("SchemaCredDefOracle");
+  const schemaCredDefOracle = (await upgrades.deployProxy(
+    OracleFactory,
+    [await rootAdmin.getAddress(), await credDefRegistry.getAddress()],
+    { kind: "uups" }
+  )) as unknown as SchemaCredDefOracle;
+  await schemaCredDefOracle.waitForDeployment();
+  await credDefRegistry.connect(rootAdmin).setOracle(await schemaCredDefOracle.getAddress());
+
   return {
     rootAdmin,
     orgAdmin,
@@ -107,7 +118,27 @@ export async function deploySystem(): Promise<DeployedSystem> {
     merkleStateRegistry,
     verifierRegistry,
     anonCredsStatusRegistry,
+    schemaCredDefOracle,
   };
+}
+
+/**
+ * Register + approve a second org with an explicit admin (defaults to member2)
+ * and optional members. Returns its bytes32 orgId. Used to model a "writer" org
+ * distinct from the schema-owning org in the oracle tests.
+ */
+export async function setupApprovedOrgWithAdmin(
+  sys: DeployedSystem,
+  admin: Signer,
+  members: Signer[] = [],
+  name = "Kanon Writer Org"
+): Promise<string> {
+  const orgId = await registerOrgAndGetId(sys.orgRegistry, admin, name, await admin.getAddress());
+  await sys.orgRegistry.connect(sys.rootAdmin).approveOrg(orgId);
+  for (const m of members) {
+    await sys.orgRegistry.connect(admin).addMember(orgId, await m.getAddress());
+  }
+  return orgId;
 }
 
 /** Register an approved + active org. Returns the bytes32 orgId (hex string). */
