@@ -14,12 +14,12 @@ library KanonTypes {
     error InvalidTransition(Status from, Status to);
     error InvalidUuid(bytes16 uuid);
 
-    /// PENDING -> APPROVED | REVOKED
+    /// PENDING -> APPROVED (requirements section 9.3 has no reject step yet, DD-023)
     /// APPROVED -> SUSPENDED | REVOKED | ARCHIVED
     /// SUSPENDED -> APPROVED | REVOKED | ARCHIVED
     /// REVOKED is final. ARCHIVED is final except that governance may still move it to REVOKED.
     function canTransition(Status from, Status to) internal pure returns (bool) {
-        if (from == Status.PENDING) return to == Status.APPROVED || to == Status.REVOKED;
+        if (from == Status.PENDING) return to == Status.APPROVED;
         if (from == Status.APPROVED) return to == Status.SUSPENDED || to == Status.REVOKED || to == Status.ARCHIVED;
         if (from == Status.SUSPENDED) return to == Status.APPROVED || to == Status.REVOKED || to == Status.ARCHIVED;
         return false;

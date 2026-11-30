@@ -23,7 +23,7 @@ import {
 
 const ALL_STATUSES = [Status.NONE, Status.PENDING, Status.APPROVED, Status.SUSPENDED, Status.REVOKED, Status.ARCHIVED];
 const ALLOWED: Record<number, number[]> = {
-  [Status.PENDING]: [Status.APPROVED, Status.REVOKED],
+  [Status.PENDING]: [Status.APPROVED],
   [Status.APPROVED]: [Status.SUSPENDED, Status.REVOKED, Status.ARCHIVED],
   [Status.SUSPENDED]: [Status.APPROVED, Status.REVOKED, Status.ARCHIVED],
   [Status.REVOKED]: [],

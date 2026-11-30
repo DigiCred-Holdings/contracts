@@ -367,13 +367,22 @@ describe("KanonDidRegistry", function () {
         .withArgs(Status.ARCHIVED, Status.APPROVED);
     });
 
-    it("governance can reject a PENDING DID and revoke an ARCHIVED one", async function () {
-      const { dids, roles, others } = reg;
+    it("governance can't revoke a PENDING DID, the org fixes it with updateDid and governance approves", async function () {
+      const { dids, roles } = reg;
       const gov = dids.connect(roles.governance);
       await dids.connect(admin).registerDid(orgId, validDoc());
       await expect(gov.setDidStatus(orgId, Status.REVOKED))
+        .to.be.revertedWithCustomError(dids, "InvalidTransition")
+        .withArgs(Status.PENDING, Status.REVOKED);
+      await expect(dids.connect(admin).updateDid(orgId, validDoc())).to.emit(dids, "DidUpdated").withArgs(orgId);
+      await expect(gov.setDidStatus(orgId, Status.APPROVED))
         .to.emit(dids, "DidStatusChanged")
-        .withArgs(orgId, Status.PENDING, Status.REVOKED, true);
+        .withArgs(orgId, Status.PENDING, Status.APPROVED, true);
+    });
+
+    it("governance can revoke an ARCHIVED DID", async function () {
+      const { dids, roles, others } = reg;
+      const gov = dids.connect(roles.governance);
 
       const other = await registerOrg(reg, others[5]);
       await dids.connect(others[5]).registerDid(other, validDoc());
