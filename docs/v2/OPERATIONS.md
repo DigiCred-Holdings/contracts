@@ -13,6 +13,8 @@ Every change below is a governance proposal. Kanon proposals go through the Kano
 | Before voting on an allowlist upgrade | `scripts/v2/verify-allowlist.ts` against a build of the new implementation |
 | Before proposing a registry, resolver or info upgrade | `scripts/v2/propose-upgrade.ts` |
 
+`verify-kanon.ts` and `verify-vdr.ts` print every past upgrade of the resolver, info and registry proxies that a Kanon proposal executed (`upgraded to <implementation> by a Kanon proposal in tx <hash>`). Match each line with its proposal. Any other implementation change fails the check.
+
 ## 2. Monitoring
 
 Watch these events on every v2 contract and alert when the emitting transaction did not come from the expected timelock executing a queued proposal (a `CallExecuted` log from that timelock in the same receipt):

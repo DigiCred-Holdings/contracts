@@ -52,6 +52,18 @@ describe("v2 verify-kanon", () => {
     ]);
   });
 
+  it("lists a resolver upgrade a Kanon proposal made and passes it", async () => {
+    const r = await deployRoot();
+    const resolver = r.params.resolver;
+    const next = await (await ethers.deployContract("KanonResolverRegistry")).getAddress();
+    const upgrade = r.kanon.resolver.interface.encodeFunctionData("upgradeToAndCall", [next, "0x"]);
+    await proposeAndExecute(r.kanon.governor, [resolver], [0n], [upgrade], "Upgrade the resolver", r.members.slice(0, 2));
+    const report = await vetKanon(r.params);
+    expect(report.problems).to.deep.equal([]);
+    expect(report.upgrades).to.have.length(1);
+    expect(report.upgrades[0]).to.match(new RegExp(`^resolver ${resolver}: upgraded to ${next} by a Kanon proposal in tx 0x[0-9a-f]{64}$`));
+  });
+
   it("flags an extra Kanon proposer, a stray timelock call and a foreign resolver registrar", async () => {
     const r = await deployRoot();
     const timelock = r.kanon.timelock;

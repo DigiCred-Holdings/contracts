@@ -35,6 +35,8 @@ export interface KanonReport {
   governor: string | null;
   membership: string | null;
   allowlistImplementations: string[];
+  /** Resolver upgrades Kanon proposals made, for members to match with those proposals. */
+  upgrades: string[];
 }
 
 export async function vetKanon(p: KanonVetParams): Promise<KanonReport> {
@@ -56,7 +58,8 @@ export async function vetKanon(p: KanonVetParams): Promise<KanonReport> {
     }
   }
 
-  problems.push(...(await vetProxy("resolver", p.resolver, RESOLVER_FQN)));
+  const resolverProxy = await vetProxy("resolver", p.resolver, RESOLVER_FQN, timelock);
+  problems.push(...resolverProxy.problems);
   const holders = await roleHolders(p.resolver);
   const want: Record<keyof typeof RESOLVER_ROLES, string> = {
     DEFAULT_ADMIN: timelock,
@@ -84,7 +87,7 @@ export async function vetKanon(p: KanonVetParams): Promise<KanonReport> {
   } else if (p.requireAllowlist ?? true) {
     problems.push(`allowlist ${DEPLOY_ALLOWLIST_ADDRESS}: no code, the genesis must predeploy it`);
   }
-  return { problems, governor, membership, allowlistImplementations };
+  return { problems, governor, membership, allowlistImplementations, upgrades: resolverProxy.upgrades };
 }
 
 async function main(): Promise<void> {
@@ -103,6 +106,7 @@ async function main(): Promise<void> {
     for (const line of await describeGovernance(g, "kanon")) console.log(line);
   }
   for (const impl of report.allowlistImplementations) console.log(`allowlist upgraded to ${impl}`);
+  for (const line of report.upgrades) console.log(line);
   for (const problem of report.problems) console.log(`FAIL ${problem}`);
   if (report.problems.length > 0) process.exitCode = 1;
   else console.log("ok: the Kanon root runs the audited builds and only Kanon governance controls it");

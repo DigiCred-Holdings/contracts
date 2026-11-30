@@ -1,7 +1,7 @@
 import hre, { ethers } from "hardhat";
 import { readFileSync } from "fs";
 import { join } from "path";
-import { getAddress, id, Log, ZeroAddress, ZeroHash } from "ethers";
+import { getAddress, id, Log, TransactionReceipt, ZeroAddress, ZeroHash } from "ethers";
 import { chainKind, requireVerifierAllowed } from "./lib";
 
 // Pre-vote check for a registerVdr proposal. registerVdr itself can't tell who controls a stack, because a hostile
@@ -146,37 +146,71 @@ export async function roleHolders(target: string): Promise<Map<string, Set<strin
   return holders;
 }
 
-/**
- * The proxy must be the stock OZ ERC1967Proxy, run the audited implementation, and have one Upgraded event, from the
- * tx that created it. A custom proxy can forward to the audited build and still keep its own storage write path, and
- * a first implementation can write any storage before it hands over. So a VDR that Kanon upgraded later fails the
- * history check, and members confirm each extra implementation against its Kanon proposal.
- */
 export async function implementationOf(proxy: string): Promise<string | null> {
   const slot = await ethers.provider.getStorage(proxy, IMPLEMENTATION_SLOT);
   return BigInt(slot) === 0n ? null : getAddress("0x" + slot.slice(26));
 }
 
-export async function vetProxy(label: string, address: string, fqn: string): Promise<string[]> {
+export interface ProxyReport {
+  problems: string[];
+  /** Each later implementation a Kanon proposal set, for members to match with that proposal. */
+  upgrades: string[];
+}
+
+function executedByKanon(receipt: TransactionReceipt, kanonTimelock: string, proxy: string, implementation: string): boolean {
+  return receipt.logs.some((log) => {
+    if (getAddress(log.address) !== kanonTimelock || log.topics[0] !== CALL_EXECUTED) return false;
+    const { target, data } = KANON_CALLS.parseLog(log)!.args;
+    if (getAddress(target as string) !== proxy) return false;
+    const call = KANON_CALLS.parseTransaction({ data: data as string });
+    return call?.name === "upgradeToAndCall" && getAddress(call.args.newImplementation as string) === implementation;
+  });
+}
+
+/**
+ * The proxy must be the stock OZ ERC1967Proxy and run the audited implementation. A custom proxy can forward to the
+ * audited build and still keep its own storage write path, and a first implementation can write any storage before it
+ * hands over, so the first Upgraded must come from the proxy constructor. Every later one must be an upgradeToAndCall
+ * of that proxy executed by the Kanon timelock, and the last one must name the current implementation.
+ */
+export async function vetProxy(label: string, address: string, fqn: string, kanonTimelock: string): Promise<ProxyReport> {
   const code = await ethers.provider.getCode(address);
-  if (code === "0x") return [`${label} ${address}: no code, not an ERC-1967 proxy`];
+  if (code === "0x") return { problems: [`${label} ${address}: no code, not an ERC-1967 proxy`], upgrades: [] };
   const problems: string[] = [];
   if (code.toLowerCase() !== stockProxyRuntime()) problems.push(`${label} ${address}: proxy runtime is not the stock OZ ERC1967Proxy`);
   const impl = await implementationOf(address);
-  if (impl === null) return [...problems, `${label} ${address}: not an ERC-1967 proxy`];
+  if (impl === null) return { problems: [...problems, `${label} ${address}: not an ERC-1967 proxy`], upgrades: [] };
   if (!(await runsBuild(impl, fqn))) problems.push(`${label} ${address}: implementation ${impl} is not the audited ${fqn} build`);
 
-  const upgrades = await pagedLogs(address, [UPGRADED]);
-  const named = upgrades.map((l) => getAddress(ethers.dataSlice(l.topics[1], 12)));
-  const created = upgrades.length === 1 ? await ethers.provider.getTransactionReceipt(upgrades[0].transactionHash) : null;
-  const fromConstructor = created !== null && created.contractAddress !== null && getAddress(created.contractAddress) === getAddress(address);
-  if (named.length !== 1 || named[0] !== impl || !fromConstructor) {
-    problems.push(
-      `${label} ${address}: implementation history [${named.join(", ")}], expected one Upgraded to ${impl} from the proxy constructor`,
-    );
+  const proxy = getAddress(address);
+  const timelock = getAddress(kanonTimelock);
+  const upgrades: string[] = [];
+  const logs = await pagedLogs(address, [UPGRADED]);
+  const named = logs.map((l) => getAddress(ethers.dataSlice(l.topics[1], 12)));
+  for (const [i, log] of logs.entries()) {
+    const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
+    const tx = log.transactionHash;
+    if (i === 0) {
+      if (receipt?.contractAddress == null || getAddress(receipt.contractAddress) !== proxy) {
+        problems.push(`${label} ${address}: first Upgraded to ${named[0]} is not from the proxy constructor, tx ${tx}`);
+      }
+    } else if (receipt !== null && executedByKanon(receipt, timelock, proxy, named[i])) {
+      upgrades.push(`${label} ${address}: upgraded to ${named[i]} by a Kanon proposal in tx ${tx}`);
+    } else {
+      problems.push(`${label} ${address}: upgraded to ${named[i]} outside a Kanon proposal in tx ${tx}`);
+    }
   }
-  return problems;
+  if (named.length === 0 || named[named.length - 1] !== impl) {
+    problems.push(`${label} ${address}: implementation history [${named.join(", ")}] does not end at the current implementation ${impl}`);
+  }
+  return { problems, upgrades };
 }
+
+const CALL_EXECUTED = id("CallExecuted(bytes32,uint256,address,uint256,bytes)");
+const KANON_CALLS = new ethers.Interface([
+  "event CallExecuted(bytes32 indexed id, uint256 indexed index, address target, uint256 value, bytes data)",
+  "function upgradeToAndCall(address newImplementation, bytes data)",
+]);
 
 const TIMELOCK_EVENTS = new ethers.Interface([
   "event CallScheduled(bytes32 indexed id, uint256 indexed index, address target, uint256 value, bytes data, bytes32 predecessor, uint256 delay)",
@@ -209,9 +243,15 @@ export async function strayOperations(timelock: string, governor: string, label:
   return problems;
 }
 
-/** Returns every problem found. An empty list means the stack is wired and administered as deployVdr leaves it. */
-export async function vetVdr(p: VetParams): Promise<string[]> {
+export interface VdrReport {
+  /** Empty when the stack is wired and administered as deployVdr leaves it. */
+  problems: string[];
+  upgrades: string[];
+}
+
+export async function vetVdr(p: VetParams): Promise<VdrReport> {
   const problems: string[] = [];
+  const upgrades: string[] = [];
   const info = await ethers.getContractAt("KanonVdrInfo", p.info);
   const regs = await info.registries();
   const governance = await info.governance();
@@ -234,7 +274,9 @@ export async function vetVdr(p: VetParams): Promise<string[]> {
   let audited = true;
   for (const [label, fqn] of Object.entries(CONTRACTS) as [keyof typeof CONTRACTS, string][]) {
     const address = targets[label];
-    problems.push(...(await vetProxy(label, address, fqn)));
+    const proxy = await vetProxy(label, address, fqn, p.kanonTimelock);
+    problems.push(...proxy.problems);
+    upgrades.push(...proxy.upgrades);
     const impl = await implementationOf(address);
     if (impl === null || !(await runsBuild(impl, fqn))) audited = false;
     if ((await ethers.provider.getCode(address)) === "0x") continue;
@@ -254,7 +296,7 @@ export async function vetVdr(p: VetParams): Promise<string[]> {
   const name = await info.vdrName().catch(() => "");
   const g = { governor: governance.governor, timelock: governance.timelock, membership: governance.membership };
   problems.push(...(await vetOverlap(p.resolver, name, p.info, { ...targets, ...g })));
-  return problems;
+  return { problems, upgrades };
 }
 
 interface Registries {
@@ -474,7 +516,9 @@ async function main(): Promise<void> {
   const kanon = await vetKanon({ resolver: params.resolver, kanonTimelock: params.kanonTimelock, pauser: kanonPauser, requireAllowlist });
   const info = await ethers.getContractAt("KanonVdrInfo", params.info);
   for (const line of await describeGovernance(await info.governance(), "vdr")) console.log(line);
-  const problems = [...kanon.problems, ...(await vetVdr(params))];
+  const vdr = await vetVdr(params);
+  for (const line of [...kanon.upgrades, ...vdr.upgrades]) console.log(line);
+  const problems = [...kanon.problems, ...vdr.problems];
   for (const problem of problems) console.log(`FAIL ${problem}`);
   if (problems.length > 0) process.exitCode = 1;
   else console.log("ok: every contract is the audited build, administered by the Kanon timelock, and no other VDR uses it");

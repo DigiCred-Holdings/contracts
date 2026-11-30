@@ -63,7 +63,7 @@ async function deployStack(quorumPercent = VOTING.quorumPercent): Promise<Stack>
     pauser: pauser.address,
     resolver: await kanon.resolver.getAddress(),
   };
-  return { kanon, vdr, members, outsider, deployer, params, vet: () => vetVdr(params) };
+  return { kanon, vdr, members, outsider, deployer, params, vet: async () => (await vetVdr(params)).problems };
 }
 
 async function impersonate<T>(address: string, f: (signer: HardhatEthersSigner) => Promise<T>): Promise<T> {
@@ -85,7 +85,7 @@ describe("v2 verify-vdr", () => {
 
     const o = s.outsider.address;
     const rogue = await deployVdrInfo("rogue", { admin: o, upgrader: o, config: o, governance: o, pauser: o }, await (await deployMockOrgSource()).getAddress());
-    const problems = await vetVdr({ ...s.params, info: await rogue.getAddress() });
+    const { problems } = await vetVdr({ ...s.params, info: await rogue.getAddress() });
     expect(problems.some((x) => /^info .*DEFAULT_ADMIN held by \[0x/.test(x) && x.includes(o))).to.equal(true);
     expect(problems.some((x) => /^info .*UPGRADER held by/.test(x))).to.equal(true);
     expect(problems.some((x) => /^revocationRegistry .*not an ERC-1967 proxy/.test(x))).to.equal(true);
@@ -104,20 +104,28 @@ describe("v2 verify-vdr", () => {
     expect(await reg.revocations.zeroRoot()).to.equal(ZERO_ROOT);
   });
 
-  it("flags an implementation swap and every extra entry in the implementation history", async () => {
+  it("lists upgrades a Kanon proposal made and flags any other implementation change", async () => {
     const s = await deployStack();
     const schemas = await s.vdr.registries.schemaRegistry.getAddress();
-    const original = await upgrades.erc1967.getImplementationAddress(schemas);
-    const other = await ethers.deployContract("KanonOrgRegistry");
     const asProxy = await ethers.getContractAt("KanonRegistryBase", schemas);
-    await impersonate(s.params.kanonTimelock, (t) => asProxy.connect(t).upgradeToAndCall(other.getAddress(), "0x"));
+    const next = await (await ethers.deployContract("KanonSchemaRegistry")).getAddress();
+    const upgrade = asProxy.interface.encodeFunctionData("upgradeToAndCall", [next, "0x"]);
+    await proposeAndExecute(s.kanon.governor, [schemas], [0n], [upgrade], "Upgrade the schema registry", s.members.slice(0, 2));
+    const report = await vetVdr(s.params);
+    expect(report.problems).to.deep.equal([]);
+    expect(report.upgrades).to.have.length(1);
+    expect(report.upgrades[0]).to.match(new RegExp(`^schemaRegistry ${schemas}: upgraded to ${next} by a Kanon proposal in tx 0x[0-9a-f]{64}$`));
+
+    const other = await (await ethers.deployContract("KanonOrgRegistry")).getAddress();
+    await impersonate(s.params.kanonTimelock, (t) => asProxy.connect(t).upgradeToAndCall(other, "0x"));
     let problems = await s.vet();
     expect(problems.some((x) => /^schemaRegistry .*is not the audited .*KanonSchemaRegistry build/.test(x))).to.equal(true);
+    expect(problems.some((x) => x.startsWith(`schemaRegistry ${schemas}: upgraded to ${other} outside a Kanon proposal in tx 0x`))).to.equal(true);
 
-    await impersonate(s.params.kanonTimelock, (t) => asProxy.connect(t).upgradeToAndCall(original, "0x"));
+    await impersonate(s.params.kanonTimelock, (t) => asProxy.connect(t).upgradeToAndCall(next, "0x"));
     problems = await s.vet();
-    expect(problems).to.have.length(1);
-    expect(problems[0]).to.match(/^schemaRegistry .*implementation history \[0x.*, 0x.*, 0x.*\], expected one Upgraded to/);
+    expect(problems).to.have.length(2);
+    expect(problems.every((x) => /^schemaRegistry .*: upgraded to 0x[0-9a-fA-F]{40} outside a Kanon proposal in tx 0x/.test(x))).to.equal(true);
   });
 
   it("flags registries wired to contracts outside the VDR and an accept-all verifier (audit PoC A)", async () => {
@@ -246,7 +254,7 @@ describe("v2 verify-vdr", () => {
       [roles, "nyedu", plain(regs), { governor: g.governor, timelock: g.timelock, membership: g.membership }, "https://gov.example/nyedu"],
       { kind: "uups" },
     );
-    const problems = await vetVdr({ ...s.params, info: await alias.getAddress() });
+    const { problems } = await vetVdr({ ...s.params, info: await alias.getAddress() });
     expect(problems).to.include(`orgRegistry ${regs.orgRegistry}: already used by VDR wyedu`);
     expect(problems).to.include(`timelock ${g.timelock}: already used by VDR wyedu`);
     expect(problems.filter((x) => /already used by VDR wyedu/.test(x))).to.have.length(8);
