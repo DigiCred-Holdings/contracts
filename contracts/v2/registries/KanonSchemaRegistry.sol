@@ -28,6 +28,7 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
 
     function initialize(Roles calldata roles, IKanonOrgRegistry orgs) external initializer {
         __KanonRegistryBase_init(roles);
+        if (address(orgs) == address(0)) revert ZeroAddress();
         _s().orgs = orgs;
     }
 
@@ -107,6 +108,10 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
         grant.changedAt = now_;
         grant.grantedBy = msg.sender;
         emit GrantChanged(ownerOrgId, schemaId, granteeOrgId, from, to, msg.sender);
+    }
+
+    function dependencies() external view returns (address orgs) {
+        return address(_s().orgs);
     }
 
     function getSchema(bytes16 ownerOrgId, bytes16 schemaId) external view returns (Schema memory) {

@@ -72,6 +72,40 @@ describe("v2 initializers", () => {
     }
   });
 
+  it("the DID, schema and cred def registries reject a zero dependency", async () => {
+    const reg = await loadFixture(deployRegistries);
+    const r = rolesArg(reg.roles);
+    const orgs = await reg.orgs.getAddress();
+    for (const name of ["KanonDidRegistry", "KanonSchemaRegistry"]) {
+      const factory = await ethers.getContractFactory(name);
+      await expect(upgrades.deployProxy(factory, [r, ethers.ZeroAddress], { kind: "uups" }), name).to.be.revertedWithCustomError(
+        factory,
+        "ZeroAddress",
+      );
+    }
+    const factory = await ethers.getContractFactory("KanonCredDefRegistry");
+    const deps = [orgs, await reg.schemas.getAddress(), await reg.dids.getAddress()];
+    for (let i = 0; i < deps.length; i++) {
+      const args = [...deps];
+      args[i] = ethers.ZeroAddress;
+      await expect(upgrades.deployProxy(factory, [r, ...args], { kind: "uups" }), `dep ${i}`).to.be.revertedWithCustomError(
+        factory,
+        "ZeroAddress",
+      );
+    }
+  });
+
+  it("every registry reports the dependencies it was initialized with", async () => {
+    const reg = await loadFixture(deployRegistries);
+    const [orgs, dids, schemas, credDefs, hasher] = await Promise.all(
+      [reg.orgs, reg.dids, reg.schemas, reg.credDefs, reg.hasher].map((c) => c.getAddress()),
+    );
+    expect(await reg.dids.dependencies()).to.equal(orgs);
+    expect(await reg.schemas.dependencies()).to.equal(orgs);
+    expect(await reg.credDefs.dependencies()).to.deep.equal([orgs, schemas, dids]);
+    expect(await reg.revocations.dependencies()).to.deep.equal([orgs, dids, credDefs, hasher]);
+  });
+
   it("KanonRevocationRegistry rejects zero dependencies and a grace period over 600", async () => {
     const reg = await loadFixture(deployRegistries);
     const factory = await ethers.getContractFactory("KanonRevocationRegistry");

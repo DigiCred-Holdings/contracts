@@ -47,6 +47,7 @@ interface IKanonSchemaRegistry {
     error SelfGrant();
     error GranteeNotFound(bytes16 orgId);
     error GovernanceOrgUsesGovernedSchemas(bytes16 orgId);
+    error ZeroAddress();
 
     event SchemaRegistered(bytes16 indexed ownerOrgId, bytes16 indexed schemaId, SchemaKind kind, string name, string version);
     event SchemaStatusChanged(bytes16 indexed ownerOrgId, bytes16 indexed schemaId, KanonTypes.Status from, KanonTypes.Status to);
@@ -92,4 +93,7 @@ interface IKanonSchemaRegistry {
         external
         view
         returns (KanonTypes.Status);
+
+    /// The org registry this one reads, set once at initialize.
+    function dependencies() external view returns (address orgs);
 }

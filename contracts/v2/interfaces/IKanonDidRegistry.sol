@@ -63,6 +63,7 @@ interface IKanonDidRegistry {
     error EmptyField();
     error InvalidFragment(bytes32 id);
     error InvalidPublicKey();
+    error ZeroAddress();
 
     event DidRegistered(bytes16 indexed orgId, KanonTypes.Status status);
     event DidUpdated(bytes16 indexed orgId);
@@ -89,4 +90,7 @@ interface IKanonDidRegistry {
 
     /// DID status and the owner org status, so resolvers can report both.
     function stateOf(bytes16 orgId) external view returns (KanonTypes.Status didStatus, KanonTypes.Status orgStatus);
+
+    /// The org registry this one reads, set once at initialize.
+    function dependencies() external view returns (address orgs);
 }

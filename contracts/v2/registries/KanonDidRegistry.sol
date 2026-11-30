@@ -29,6 +29,7 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
 
     function initialize(Roles calldata roles, IKanonOrgRegistry orgs) external initializer {
         __KanonRegistryBase_init(roles);
+        if (address(orgs) == address(0)) revert ZeroAddress();
         DidStorage storage s = _s();
         s.orgs = orgs;
         s.didApprovalRequired = true;
@@ -88,6 +89,10 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
 
     function exists(bytes16 orgId) external view returns (bool) {
         return _s().dids[orgId].status != KanonTypes.Status.NONE;
+    }
+
+    function dependencies() external view returns (address orgs) {
+        return address(_s().orgs);
     }
 
     function stateOf(bytes16 orgId) external view returns (KanonTypes.Status didStatus, KanonTypes.Status orgStatus) {

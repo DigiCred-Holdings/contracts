@@ -115,6 +115,8 @@ interface IKanonRevocationRegistry {
 
     function credDefFelt(bytes16 issuerOrgId, bytes16 credDefId) external pure returns (uint256);
     function zeroRoot() external view returns (uint256);
+    /// The registries and hasher this one reads, set once at initialize.
+    function dependencies() external view returns (address orgs, address dids, address credDefs, address hasher);
     function graceSeconds() external view returns (uint64);
     function activeCircuit() external view returns (uint32);
     function verifierOf(uint32 circuit) external view returns (address);

@@ -35,6 +35,7 @@ contract KanonCredDefRegistry is KanonRegistryBase, IKanonCredDefRegistry {
         initializer
     {
         __KanonRegistryBase_init(roles);
+        if (address(orgs) == address(0) || address(schemas) == address(0) || address(dids) == address(0)) revert ZeroAddress();
         CredDefStorage storage s = _s();
         s.orgs = orgs;
         s.schemas = schemas;
@@ -129,6 +130,11 @@ contract KanonCredDefRegistry is KanonRegistryBase, IKanonCredDefRegistry {
         a.schemaOwnerOrg = s.orgs.statusOf(cd.schemaOwnerOrgId);
         a.authorized = KanonTypes.isTrusted(a.credDef) && KanonTypes.isTrustedIssuer(a.issuerOrg)
             && KanonTypes.isTrustedIssuer(a.did) && KanonTypes.isTrusted(a.schema) && KanonTypes.isTrustedIssuer(a.schemaOwnerOrg);
+    }
+
+    function dependencies() external view returns (address orgs, address schemas, address dids) {
+        CredDefStorage storage s = _s();
+        return (address(s.orgs), address(s.schemas), address(s.dids));
     }
 
     function signatureType() external pure returns (string memory) {

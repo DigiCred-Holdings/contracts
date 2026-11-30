@@ -45,6 +45,7 @@ interface IKanonCredDefRegistry {
     error InvalidValue();
     error RevRegIdTaken(bytes16 issuerOrgId, bytes16 revRegId);
     error TooManyAttributesForRevocation(uint256 count, uint256 max);
+    error ZeroAddress();
 
     event CredDefRegistered(
         bytes16 indexed issuerOrgId,
@@ -95,4 +96,7 @@ interface IKanonCredDefRegistry {
     function authorization(bytes16 issuerOrgId, bytes16 credDefId) external view returns (Authorization memory);
 
     function signatureType() external pure returns (string memory);
+
+    /// The registries this one reads, set once at initialize.
+    function dependencies() external view returns (address orgs, address schemas, address dids);
 }

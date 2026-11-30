@@ -242,6 +242,11 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         return _s().zeros[DEPTH];
     }
 
+    function dependencies() external view returns (address orgs, address dids, address credDefs, address hasher) {
+        RevocationStorage storage s = _s();
+        return (address(s.orgs), address(s.dids), address(s.credDefs), address(s.hasher));
+    }
+
     function graceSeconds() external view returns (uint64) {
         return _s().graceSeconds;
     }
