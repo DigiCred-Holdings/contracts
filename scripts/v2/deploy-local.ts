@@ -1,11 +1,30 @@
 import { ethers, network } from "hardhat";
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
-import { deployKanon, deployVdr, registerVdrViaKanon } from "./deploy";
+import { Signer, SigningKey, encodeBytes32String, hashMessage } from "ethers";
+import { IKanonDidRegistry } from "../../typechain-types";
+import { deployKanon, deployVdr, registerGovernanceDid, registerVdrViaKanon } from "./deploy";
 import { DEPLOY_ALLOWLIST_ADDRESS, requireDeployableChain, requireVerifierAllowed } from "./lib";
 
 const VOTING = { votingDelay: 1, votingPeriod: 5, timelockDelay: 1 };
 const VDR_QUORUM_PERCENT = 51;
+const SECP256K1 = 1;
+
+// Which keys the governance org DID lists is pending Dave. Locally it lists member A's key in no verification
+// relationship, so it identifies the board without letting one member speak for it.
+async function localGovernanceDidDoc(member: Signer): Promise<IKanonDidRegistry.DidDocumentStruct> {
+  const message = "kanon governance did";
+  const publicKey = SigningKey.computePublicKey(SigningKey.recoverPublicKey(hashMessage(message), await member.signMessage(message)), true);
+  return {
+    verificationMethods: [{ id: encodeBytes32String("board-1"), vmType: SECP256K1, publicKey }],
+    authentication: [],
+    assertionMethod: [],
+    keyAgreement: [],
+    capabilityInvocation: [],
+    capabilityDelegation: [],
+    services: [],
+  };
+}
 
 async function main(): Promise<void> {
   const [, memberA, memberB, memberC, pauser] = await ethers.getSigners();
@@ -31,6 +50,7 @@ async function main(): Promise<void> {
     verifier: await verifier.getAddress(),
   });
   await registerVdrViaKanon(kanon, vdr, "", [memberA, memberB]);
+  await registerGovernanceDid(vdr, await localGovernanceDidDoc(memberA), [memberA, memberB]);
 
   const chainId = (await ethers.provider.getNetwork()).chainId.toString();
   const out = {

@@ -1,12 +1,12 @@
 import { expect } from "chai";
 import { ethers, upgrades } from "hardhat";
 import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
-import { KanonDeployment, VdrDeployment, deployKanon, deployVdr, registerVdrViaKanon } from "../../scripts/v2/deploy";
+import { KanonDeployment, VdrDeployment, deployKanon, deployVdr, registerGovernanceDid, registerVdrViaKanon } from "../../scripts/v2/deploy";
 import { proposeAndExecute } from "../../scripts/v2/lib";
 import { VetParams, ZERO_ROOT, describeGovernance, describeVdr, membersOf, vetVdr } from "../../scripts/v2/verify-vdr";
 import { KanonOrgRegistry, KanonRevocationRegistry } from "../../typechain-types";
 import { deployMockOrgSource, deployVdrInfo } from "./platformHelpers";
-import { ALL_CAPS, Status, deployMockVerifier, deployRegistries, uuidV4 } from "./helpers";
+import { ALL_CAPS, Status, deployMockVerifier, deployRegistries, minimalDidDoc, uuidV4 } from "./helpers";
 
 const VOTING = { votingDelay: 1, votingPeriod: 5, quorumPercent: 51, timelockDelay: 60 };
 const KANON_TIMING = { votingDelay: 1, votingPeriod: 5, timelockDelay: 60 };
@@ -101,7 +101,13 @@ describe("v2 verify-vdr", () => {
     const lines = await describeGovernance({ governor: g.governor, timelock: g.timelock, membership: g.membership }, "vdr");
     expect(lines[0]).to.equal(`vdr members: ${s.members.map((m) => m.address).join(", ")}`);
     expect(lines[1]).to.equal("vdr votingDelay 1 blocks, votingPeriod 5 blocks, quorum 51 percent, proposalThreshold 1, timelock delay 60 s");
-    expect(await describeVdr(s.params.info)).to.deep.equal(["vdr revocation graceSeconds 60 s"]);
+    expect(await describeVdr(s.params.info)).to.deep.equal([
+      "vdr revocation graceSeconds 60 s",
+      `vdr governance org DID ${GOVERNANCE_ORG_ID} NONE`,
+    ]);
+    await registerGovernanceDid(s.vdr, minimalDidDoc(), s.members.slice(0, 2));
+    expect((await describeVdr(s.params.info))[1]).to.equal(`vdr governance org DID ${GOVERNANCE_ORG_ID} APPROVED`);
+    expect(await s.vet()).to.deep.equal([]);
     const reg = await deployRegistries();
     expect(await reg.revocations.zeroRoot()).to.equal(ZERO_ROOT);
   });
@@ -248,7 +254,7 @@ describe("v2 verify-vdr", () => {
     const s = await deployStack(VOTING.quorumPercent, 600);
     const revocations = (await s.vdr.info.registries()).revocationRegistry;
     expect(await s.vet()).to.deep.equal([`revocationRegistry ${revocations}: graceSeconds() is 600, policy allows at most 60`]);
-    expect(await describeVdr(s.params.info)).to.deep.equal(["vdr revocation graceSeconds 600 s"]);
+    expect((await describeVdr(s.params.info))[0]).to.equal("vdr revocation graceSeconds 600 s");
     expect(await (await deployStack(VOTING.quorumPercent, 30)).vet()).to.deep.equal([]);
   });
 

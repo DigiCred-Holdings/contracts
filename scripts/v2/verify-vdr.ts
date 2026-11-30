@@ -477,11 +477,20 @@ export async function describeGovernance(g: Governance, prefix: string): Promise
   ];
 }
 
+const STATUS_NAMES = ["NONE", "PENDING", "APPROVED", "SUSPENDED", "REVOKED", "ARCHIVED"] as const;
+
+/** The governance org DID comes after registerVdr (requirements section 16.1 step 7), so it is shown, not required. */
 export async function describeVdr(info: string): Promise<string[]> {
   const regs = await (await ethers.getContractAt("KanonVdrInfo", info)).registries();
   const revocations = await ethers.getContractAt("KanonRevocationRegistry", regs.revocationRegistry);
   const grace = await revocations.graceSeconds().then(String, () => "unreadable");
-  return [`vdr revocation graceSeconds ${grace} s`];
+  const orgs = await ethers.getContractAt("KanonOrgRegistry", regs.orgRegistry);
+  const dids = await ethers.getContractAt("KanonDidRegistry", regs.didRegistry);
+  const governanceDid = await orgs.governanceOrgId().then(
+    async (orgId) => `${orgId} ${STATUS_NAMES[Number((await dids.stateOf(orgId)).didStatus)]}`,
+    () => "unreadable",
+  );
+  return [`vdr revocation graceSeconds ${grace} s`, `vdr governance org DID ${governanceDid}`];
 }
 
 /** SC-010: no address of the proposed stack may already belong to another registered VDR. */

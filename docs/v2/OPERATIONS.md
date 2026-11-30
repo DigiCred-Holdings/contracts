@@ -62,3 +62,7 @@ Governance `replaceAdmin`s the org to a new key. Until the issuer is back, VDR g
 ## 6. Revocation batcher
 
 The ACA-Py batcher and its recovery after a crash or a lost receipt are in `REVOCATION.md` section 5. One agent process signs for a district key (`ASSUMPTIONS.md`, Chain and ops).
+
+## 7. Governance org DID
+
+Right after Kanon registers a VDR (requirements section 16.1 step 7), one VDR proposal with two calls on its DID registry registers the governance org DID: `registerDid(governanceOrgId, doc)` then `setDidStatus(governanceOrgId, APPROVED)` (drop the second call when `didApprovalRequired` is false). `registerGovernanceDid` in `scripts/v2/deploy.ts` builds it, and `deploy-local.ts` runs it. Governed schemas name this DID as `issuerId`, so until then it resolves `notFound`. `verify-vdr.ts` prints its status.

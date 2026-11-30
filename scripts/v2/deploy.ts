@@ -1,6 +1,6 @@
 import { ethers, upgrades } from "hardhat";
 import { BaseContract, Signer } from "ethers";
-import { IPoseidonT4, KanonResolverRegistry, KanonVdrInfo } from "../../typechain-types";
+import { IKanonDidRegistry, IPoseidonT4, KanonDidRegistry, KanonOrgRegistry, KanonResolverRegistry, KanonVdrInfo } from "../../typechain-types";
 import {
   GovernanceDeployment,
   VotingParams,
@@ -170,6 +170,26 @@ export async function registerVdrViaKanon(
     [0n],
     [calldata],
     `Register VDR ${vdr.name}`,
+    voters,
+  );
+}
+
+const DID_APPROVED = 2;
+
+/** Requirements section 16.1 step 7: one VDR proposal registers the governance org DID and approves it. */
+export async function registerGovernanceDid(vdr: VdrDeployment, doc: IKanonDidRegistry.DidDocumentStruct, voters: Signer[]): Promise<bigint> {
+  const orgs = vdr.registries.orgRegistry as unknown as KanonOrgRegistry;
+  const dids = vdr.registries.didRegistry as unknown as KanonDidRegistry;
+  const orgId = await orgs.governanceOrgId();
+  const target = await dids.getAddress();
+  const calldatas = [dids.interface.encodeFunctionData("registerDid", [orgId, doc])];
+  if (await dids.didApprovalRequired()) calldatas.push(dids.interface.encodeFunctionData("setDidStatus", [orgId, DID_APPROVED]));
+  return proposeAndExecute(
+    vdr.governor,
+    calldatas.map(() => target),
+    calldatas.map(() => 0n),
+    calldatas,
+    `Register the ${vdr.name} governance org DID`,
     voters,
   );
 }
