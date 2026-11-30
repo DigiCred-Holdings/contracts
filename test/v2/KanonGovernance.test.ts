@@ -12,6 +12,7 @@ import {
   chainKind,
   deployGovernance,
   proposeAndExecute,
+  withProposer,
 } from "../../scripts/v2/lib";
 import { deployMockOrgSource, deployVdrInfo, roleAddresses } from "./platformHelpers";
 import { roleHolders } from "../../scripts/v2/verify-vdr";
@@ -484,6 +485,24 @@ describe("v2 Kanon governance", () => {
       .to.emit(governor, "ProposalCanceled")
       .withArgs(id);
     expect(await governor.state(id)).to.equal(CANCELED);
+  });
+
+  it("binds a description to its proposer, so another member can't take it over and cancel it", async () => {
+    const { kanon, members } = await loadFixture(kanonFixture);
+    const { targets, values, calldatas } = await registerCall(kanon, "wyedu");
+    const governor = kanon.governor;
+    const description = withProposer("Register wyedu", await members[0].getAddress());
+    expect(withProposer(description, await members[0].getAddress())).to.equal(description);
+    expect(description).to.match(/#proposer=0x[0-9a-f]{40}$/);
+    await expect(governor.connect(members[1]).propose(targets, values, calldatas, description))
+      .to.be.revertedWithCustomError(governor, "GovernorRestrictedProposer")
+      .withArgs(await members[1].getAddress());
+    await expect(governor.connect(members[0]).propose(targets, values, calldatas, description)).to.emit(governor, "ProposalCreated");
+
+    const id = await proposeAndExecute(governor, targets, values, calldatas, "Register wyedu again", members.slice(1, 4));
+    const created = await governor.queryFilter(governor.filters.ProposalCreated(), 0);
+    const last = created.find((e) => e.args.proposalId === id)!;
+    expect(last.args.description).to.equal(withProposer("Register wyedu again", await members[1].getAddress()));
   });
 
   it("cannot execute before the timelock delay", async () => {

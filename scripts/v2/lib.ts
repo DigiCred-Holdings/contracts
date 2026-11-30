@@ -187,6 +187,15 @@ async function waitUntilTimestamp(eta: bigint, kind: ChainKind): Promise<void> {
   }
 }
 
+/**
+ * OZ Governor refuses this description from anyone but `proposer`, so another member can't submit the same proposal
+ * first and then cancel it while Pending to burn its id.
+ */
+export function withProposer(description: string, proposer: string): string {
+  const suffix = `#proposer=${getAddress(proposer).toLowerCase()}`;
+  return description.endsWith(suffix) ? description : `${description}${suffix}`;
+}
+
 /** Hardhat and anvil fast-forward with hardhat_mine and evm_increaseTime. A real chain (Besu) polls until blocks pass. */
 export async function proposeAndExecute(
   governor: KanonGovernor,
@@ -201,10 +210,11 @@ export async function proposeAndExecute(
   if (new Set(await Promise.all(voters.map((v) => v.getAddress()))).size < MIN_FOR_VOTES) {
     throw new Error(`proposeAndExecute needs at least ${MIN_FOR_VOTES} distinct voters`);
   }
-  const descriptionHash = ethers.id(description);
+  const bound = withProposer(description, await voters[0].getAddress());
+  const descriptionHash = ethers.id(bound);
   const proposalId = await governor.hashProposal(targets, values, calldatas, descriptionHash);
 
-  await (await governor.connect(voters[0]).propose(targets, values, calldatas, description)).wait();
+  await (await governor.connect(voters[0]).propose(targets, values, calldatas, bound)).wait();
   await waitUntilAfterBlock(await governor.proposalSnapshot(proposalId), chain);
   for (const voter of voters) {
     await (await governor.connect(voter).castVote(proposalId, 1)).wait();

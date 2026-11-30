@@ -1,6 +1,6 @@
 import { ethers } from "hardhat";
 import { ZeroAddress, getAddress, isAddress } from "ethers";
-import { DEPLOY_ALLOWLIST_ADDRESS } from "./lib";
+import { DEPLOY_ALLOWLIST_ADDRESS, withProposer } from "./lib";
 
 export type AllowlistAction = "add" | "remove" | "upgrade" | "transfer-owner";
 
@@ -61,10 +61,12 @@ async function main(): Promise<void> {
   const governorAddress = process.env.KANON_GOVERNOR;
   if (process.env.KANON_PROPOSE !== "1") return;
   if (governorAddress === undefined) throw new Error("KANON_PROPOSE=1 needs KANON_GOVERNOR, the Kanon root Governor");
-  const governor = await ethers.getContractAt("KanonGovernor", governorAddress);
-  const tx = await governor.propose(proposal.targets, proposal.values, proposal.calldatas, proposal.description);
+  const [signer] = await ethers.getSigners();
+  const description = withProposer(proposal.description, await signer.getAddress());
+  const governor = await ethers.getContractAt("KanonGovernor", governorAddress, signer);
+  const tx = await governor.propose(proposal.targets, proposal.values, proposal.calldatas, description);
   await tx.wait();
-  const id = await governor.hashProposal(proposal.targets, proposal.values, proposal.calldatas, ethers.id(proposal.description));
+  const id = await governor.hashProposal(proposal.targets, proposal.values, proposal.calldatas, ethers.id(description));
   console.log(`proposed ${id} in tx ${tx.hash}`);
 }
 
