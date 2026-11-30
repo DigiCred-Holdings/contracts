@@ -263,6 +263,7 @@ describe("v2 deployVdr", function () {
     let problems = await vetWith({ governor, timelock: hostileAddress, membership });
     expect(problems.filter((x) => x.startsWith("vdr"))).to.deep.equal([
       `vdrTimelock ${hostileAddress}: not the audited contracts/governance/KanonTimelock.sol:KanonTimelock build`,
+      `vdrMembership ${membership}: owner() is ${timelock}, expected ${hostileAddress}`,
       `vdrGovernor ${governor}: timelock() is ${timelock}, expected ${hostileAddress}`,
     ]);
 
@@ -281,6 +282,25 @@ describe("v2 deployVdr", function () {
     const wrongTokenAddress = await wrongToken.getAddress();
     problems = await vetWith({ governor: wrongTokenAddress, timelock, membership });
     expect(problems).to.include(`vdrGovernor ${wrongTokenAddress}: token() is ${await otherMembership.getAddress()}, expected ${membership}`);
+
+    const votes = await ethers.deployContract("MockVotes");
+    const votesAddress = await votes.getAddress();
+    for (const [i, m] of [m1, m2, m3].entries()) await votes.mint(m.address, i + 1);
+    const onVotes = await ethers.deployContract("KanonGovernor", ["g", votesAddress, timelock, 1, 5, 51]);
+    problems = await vetWith({ governor: await onVotes.getAddress(), timelock, membership: votesAddress });
+    expect(problems.filter((x) => x.startsWith("vdrMembership"))).to.deep.equal([
+      `vdrMembership ${votesAddress}: not the audited contracts/v2/governance/KanonMembership.sol:KanonMembership build`,
+    ]);
+
+    const eoaOwned = await ethers.deployContract("KanonMembership", ["m", "M", deployer.address]);
+    const eoaOwnedAddress = await eoaOwned.getAddress();
+    for (const m of [m1, m2]) await eoaOwned.mint(m.address);
+    const onEoaOwned = await ethers.deployContract("KanonGovernor", ["g", eoaOwnedAddress, timelock, 1, 5, 51]);
+    problems = await vetWith({ governor: await onEoaOwned.getAddress(), timelock, membership: eoaOwnedAddress });
+    expect(problems.filter((x) => x.startsWith("vdrMembership"))).to.deep.equal([
+      `vdrMembership ${eoaOwnedAddress}: owner() is ${deployer.address}, expected ${timelock}`,
+      `vdrMembership ${eoaOwnedAddress}: 2 members, expected at least 3`,
+    ]);
 
     expect(await vetWith({ governor, timelock, membership })).to.deep.equal([]);
     await ethers.provider.send("hardhat_stopImpersonatingAccount", [kanonTimelock]);

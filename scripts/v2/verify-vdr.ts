@@ -28,6 +28,8 @@ const CONTRACTS = {
 } as const;
 
 const GOVERNOR_FQN = "contracts/v2/governance/KanonGovernor.sol:KanonGovernor";
+const MEMBERSHIP_FQN = "contracts/v2/governance/KanonMembership.sol:KanonMembership";
+const MIN_MEMBERS = 3n;
 const TIMELOCK_FQN = "contracts/governance/KanonTimelock.sol:KanonTimelock";
 const TIMELOCK_ROLES = {
   DEFAULT_ADMIN: ZeroHash,
@@ -181,6 +183,8 @@ async function vetVdrGovernance(g: VdrGovernance): Promise<string[]> {
     problems.push(`vdrTimelock ${timelock}: not the audited ${TIMELOCK_FQN} build`);
   }
 
+  problems.push(...(await vetVdrMembership(g.membership, timelock)));
+
   if (!(await runsBuild(g.governor, GOVERNOR_FQN))) {
     problems.push(`vdrGovernor ${g.governor}: not the audited ${GOVERNOR_FQN} build`);
     return problems;
@@ -191,6 +195,18 @@ async function vetVdrGovernance(g: VdrGovernance): Promise<string[]> {
   if (getAddress(govToken) !== getAddress(g.membership)) {
     problems.push(`vdrGovernor ${g.governor}: token() is ${govToken}, expected ${g.membership}`);
   }
+  return problems;
+}
+
+async function vetVdrMembership(address: string, timelock: string): Promise<string[]> {
+  if (!(await runsBuild(address, MEMBERSHIP_FQN))) return [`vdrMembership ${address}: not the audited ${MEMBERSHIP_FQN} build`];
+  const problems: string[] = [];
+  const membership = await ethers.getContractAt("KanonMembership", address);
+  const owner = getAddress(await membership.owner());
+  if (owner !== timelock) problems.push(`vdrMembership ${address}: owner() is ${owner}, expected ${timelock}`);
+  const latest = await ethers.provider.getBlockNumber();
+  const members = await membership.getPastTotalSupply(latest - 1);
+  if (members < MIN_MEMBERS) problems.push(`vdrMembership ${address}: ${members} members, expected at least ${MIN_MEMBERS}`);
   return problems;
 }
 
