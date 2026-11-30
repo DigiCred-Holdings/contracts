@@ -1,6 +1,6 @@
 import { ethers } from "hardhat";
 import { getAddress, id, ZeroAddress, ZeroHash } from "ethers";
-import { DEPLOY_ALLOWLIST_ADDRESS, hasDeployAllowlist } from "./lib";
+import { DEPLOY_ALLOWLIST_ADDRESS, chainKind, hasDeployAllowlist } from "./lib";
 import { vetAllowlist } from "./verify-allowlist";
 import { GOVERNANCE_POLICY, GovernancePolicy, describeGovernance, pagedLogs, roleHolders, runsBuild, vetGovernance, vetProxy } from "./verify-vdr";
 
@@ -26,7 +26,7 @@ export interface KanonVetParams {
   kanonTimelock: string;
   pauser: string;
   policy?: GovernancePolicy;
-  /** False only on a chain with no genesis allowlist (hardhat). */
+  /** False only on hardhat or anvil, which have no genesis allowlist. */
   requireAllowlist?: boolean;
 }
 
@@ -92,6 +92,7 @@ async function main(): Promise<void> {
     resolver: process.env.KANON_VET_RESOLVER ?? "",
     kanonTimelock: process.env.KANON_VET_KANON_TIMELOCK ?? "",
     pauser: process.env.KANON_VET_PAUSER ?? "",
+    requireAllowlist: (await chainKind()) === "real",
   };
   if (!params.resolver || !params.kanonTimelock || !params.pauser) {
     throw new Error("set KANON_VET_RESOLVER, KANON_VET_KANON_TIMELOCK and KANON_VET_PAUSER");
@@ -104,7 +105,7 @@ async function main(): Promise<void> {
   for (const impl of report.allowlistImplementations) console.log(`allowlist upgraded to ${impl}`);
   for (const problem of report.problems) console.log(`FAIL ${problem}`);
   if (report.problems.length > 0) process.exitCode = 1;
-  else console.log("ok: the Kanon timelock, Governor, membership, resolver and allowlist are the audited builds and only Kanon governance controls them");
+  else console.log("ok: the Kanon root runs the audited builds and only Kanon governance controls it");
 }
 
 if (require.main === module) {

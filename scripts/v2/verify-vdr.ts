@@ -2,7 +2,7 @@ import hre, { ethers } from "hardhat";
 import { readFileSync } from "fs";
 import { join } from "path";
 import { getAddress, id, Log, ZeroAddress, ZeroHash } from "ethers";
-import { requireVerifierAllowed } from "./lib";
+import { chainKind, requireVerifierAllowed } from "./lib";
 
 // Pre-vote check for a registerVdr proposal. registerVdr itself can't tell who controls a stack, because a hostile
 // contract can answer hasRole however it likes, so Kanon members run this against the proposed info address first.
@@ -466,7 +466,8 @@ async function main(): Promise<void> {
   }
   const { vetKanon } = await import("./verify-kanon");
   const kanonPauser = process.env.KANON_VET_KANON_PAUSER ?? params.pauser;
-  const kanon = await vetKanon({ resolver: params.resolver, kanonTimelock: params.kanonTimelock, pauser: kanonPauser });
+  const requireAllowlist = (await chainKind()) === "real";
+  const kanon = await vetKanon({ resolver: params.resolver, kanonTimelock: params.kanonTimelock, pauser: kanonPauser, requireAllowlist });
   const info = await ethers.getContractAt("KanonVdrInfo", params.info);
   for (const line of await describeGovernance(await info.governance(), "vdr")) console.log(line);
   const problems = [...kanon.problems, ...(await vetVdr(params))];
