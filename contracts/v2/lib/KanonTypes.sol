@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.24;
+
+library KanonTypes {
+    enum Status {
+        NONE,
+        PENDING,
+        APPROVED,
+        SUSPENDED,
+        REVOKED,
+        ARCHIVED
+    }
+
+    error InvalidTransition(Status from, Status to);
+    error InvalidUuid(bytes16 uuid);
+
+    /// PENDING -> APPROVED | REVOKED
+    /// APPROVED -> SUSPENDED | REVOKED | ARCHIVED
+    /// SUSPENDED -> APPROVED | REVOKED | ARCHIVED
+    /// REVOKED is final. ARCHIVED is final except that governance may still move it to REVOKED.
+    function canTransition(Status from, Status to) internal pure returns (bool) {
+        if (from == Status.PENDING) return to == Status.APPROVED || to == Status.REVOKED;
+        if (from == Status.APPROVED) return to == Status.SUSPENDED || to == Status.REVOKED || to == Status.ARCHIVED;
+        if (from == Status.SUSPENDED) return to == Status.APPROVED || to == Status.REVOKED || to == Status.ARCHIVED;
+        return false;
+    }
+
+    function requireTransition(Status from, Status to) internal pure {
+        if (!canTransition(from, to)) revert InvalidTransition(from, to);
+    }
+
+    function requireTransition(Status from, Status to, bool byGovernance) internal pure {
+        if (byGovernance && from == Status.ARCHIVED && to == Status.REVOKED) return;
+        requireTransition(from, to);
+    }
+
+    /// ARCHIVED stops new use but keeps past credentials valid, so it still counts for verification.
+    function isTrusted(Status s) internal pure returns (bool) {
+        return s == Status.APPROVED || s == Status.ARCHIVED;
+    }
+
+    /// RFC 9562 version 4: version nibble 0x4, variant bits 0b10.
+    function isUuidV4(bytes16 uuid) internal pure returns (bool) {
+        return uint8(uuid[6]) >> 4 == 4 && uint8(uuid[8]) >> 6 == 2;
+    }
+
+    function requireUuidV4(bytes16 uuid) internal pure {
+        if (!isUuidV4(uuid)) revert InvalidUuid(uuid);
+    }
+
+    function key(bytes16 ownerOrgId, bytes16 id) internal pure returns (bytes32) {
+        return keccak256(abi.encode(ownerOrgId, id));
+    }
+}

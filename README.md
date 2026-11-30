@@ -10,6 +10,16 @@ npx hardhat compile
 npx hardhat test
 ```
 
+### v2 revocation (KNR-2) tests
+
+There are two suites and they share nothing at run time.
+
+- `npm test` runs the hardhat suite. It needs no circuit build. The real verifier test in `test/v2/KanonRevocationRegistry.test.ts` uses the tracked `contracts/v2/verifiers/KanonNrVerifierV2.sol` and the `devProof` in `test/v2/vectors/revocation-v2.json`, and skips only when that fixture has no `devProof`.
+- `npm run test:circuit` runs the circom tests with plain mocha, not hardhat. It needs the untracked zkey, wasm and r1cs in `build/circom/v2/`, so run `npm run build:circuit` once first. It reads `../sdk/test/vectors/revocation-v2.json` when the sdk is checked out next to this repo, else the copy in `test/v2/vectors/`.
+- `npm run test:all` runs both, one after the other.
+
+Every `build:circuit` run makes a new random dev zkey and rewrites the verifier, vkey, manifest and the sdk `devProof` together. After a rebuild, copy the sdk vectors back with `cp ../sdk/test/vectors/revocation-v2.json test/v2/vectors/`, or the vkey and drift tests in `npm test` fail.
+
 Deploy to a local Besu chain:
 
 ```

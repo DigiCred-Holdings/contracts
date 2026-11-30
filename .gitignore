@@ -35,3 +35,6 @@ circom/build/prod/*.ptau
 circom/build/prod/Verifier.sol
 circom/build/prod/verification_key.json
 !circom/build/prod/transcript.txt
+
+# KNR-2 dev circuit build (circom/v2/build.sh). Hashes are pinned in circom/v2/manifest.json.
+build/circom/v2/

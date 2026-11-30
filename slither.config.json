@@ -1,0 +1,4 @@
+{
+  "filter_paths": "node_modules|contracts/(?!v2/)|contracts/v2/mocks/|contracts/v2/verifiers/",
+  "exclude_dependencies": true
+}

@@ -1,0 +1,438 @@
+import { expect } from "chai";
+import { ethers } from "hardhat";
+import { Interface } from "ethers";
+import { loadFixture } from "@nomicfoundation/hardhat-toolbox/network-helpers";
+import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
+
+import {
+  ALL_CAPS,
+  Registries,
+  Status,
+  addMember,
+  addressWord,
+  deployRegistries,
+  erc7201Slot,
+  expectPauseRoles,
+  expectUpgradeOnlyByUpgrader,
+  fragment,
+  registerOrg,
+  slotOffset,
+  storageAt,
+  unpause,
+  uuidV4,
+} from "./helpers";
+import { IKanonDidRegistry } from "../../typechain-types";
+
+type Doc = IKanonDidRegistry.DidDocumentStruct;
+
+const VmType = { Ed25519: 0, Secp256k1: 1, Bls12381G2: 2, JsonWebKey: 3, Multikey: 4 } as const;
+
+function vm(name: string, size = 32, vmType: number = VmType.Ed25519): IKanonDidRegistry.VerificationMethodStruct {
+  return { id: fragment(name), vmType, publicKey: "0x" + "ab".repeat(size) };
+}
+
+function svc(name: string, serviceType = "DIDCommMessaging", endpoint = "https://agent.example/didcomm") {
+  return { id: fragment(name), serviceType, endpoint };
+}
+
+function validDoc(): Doc {
+  return {
+    verificationMethods: [vm("key-1"), vm("key-2")],
+    authentication: [fragment("key-1")],
+    assertionMethod: [fragment("key-1")],
+    keyAgreement: [fragment("key-2")],
+    capabilityInvocation: [],
+    capabilityDelegation: [],
+    services: [svc("didcomm")],
+  };
+}
+
+describe("KanonDidRegistry", function () {
+  let reg: Registries;
+  let admin: HardhatEthersSigner;
+  let member: HardhatEthersSigner;
+  let orgId: string;
+
+  async function setup(): Promise<Registries> {
+    return deployRegistries();
+  }
+
+  beforeEach(async function () {
+    reg = await loadFixture(setup);
+    [admin, member] = reg.others;
+    orgId = await registerOrg(reg, admin);
+    await addMember(reg, admin, orgId, member);
+  });
+
+  describe("registerDid", function () {
+    it("stores the document as PENDING while didApprovalRequired is on", async function () {
+      const { dids } = reg;
+      expect(await dids.didApprovalRequired()).to.equal(true);
+      await expect(dids.connect(admin).registerDid(orgId, validDoc()))
+        .to.emit(dids, "DidRegistered")
+        .withArgs(orgId, Status.PENDING);
+      const rec = await dids.getDid(orgId);
+      expect(rec.status).to.equal(Status.PENDING);
+      expect(rec.doc.verificationMethods.length).to.equal(2);
+      expect(rec.doc.verificationMethods[1].id).to.equal(fragment("key-2"));
+      expect(rec.doc.keyAgreement).to.deep.equal([fragment("key-2")]);
+      expect(rec.doc.services[0].endpoint).to.equal("https://agent.example/didcomm");
+      expect(rec.createdAt).to.equal(rec.updatedAt);
+      expect(await dids.exists(orgId)).to.equal(true);
+      expect(await dids.stateOf(orgId)).to.deep.equal([BigInt(Status.PENDING), BigInt(Status.APPROVED)]);
+    });
+
+    it("stores the document as APPROVED once governance turns didApprovalRequired off", async function () {
+      const { dids, roles, others } = reg;
+      await expect(dids.connect(roles.governance).setDidApprovalRequired(false))
+        .to.emit(dids, "DidApprovalRequiredSet")
+        .withArgs(false);
+      expect(await dids.didApprovalRequired()).to.equal(false);
+      await expect(dids.connect(admin).registerDid(orgId, validDoc()))
+        .to.emit(dids, "DidRegistered")
+        .withArgs(orgId, Status.APPROVED);
+      expect((await dids.getDid(orgId)).status).to.equal(Status.APPROVED);
+
+      await dids.connect(roles.governance).setDidApprovalRequired(true);
+      const second = await registerOrg(reg, others[5]);
+      await expect(dids.connect(others[5]).registerDid(second, validDoc()))
+        .to.emit(dids, "DidRegistered")
+        .withArgs(second, Status.PENDING);
+      expect((await dids.getDid(second)).status).to.equal(Status.PENDING);
+    });
+
+    it("didApprovalRequired is GOVERNANCE_ROLE only", async function () {
+      const { dids, roles } = reg;
+      for (const caller of [admin, roles.admin, roles.config]) {
+        await expect(dids.connect(caller).setDidApprovalRequired(false))
+          .to.be.revertedWithCustomError(dids, "AccessControlUnauthorizedAccount")
+          .withArgs(caller.address, await dids.GOVERNANCE_ROLE());
+      }
+      expect(await dids.didApprovalRequired()).to.equal(true);
+    });
+
+    it("is org admin only", async function () {
+      const { dids, roles, others } = reg;
+      for (const caller of [member, roles.governance, others[5]]) {
+        await expect(dids.connect(caller).registerDid(orgId, validDoc()))
+          .to.be.revertedWithCustomError(dids, "NotOrgAdmin")
+          .withArgs(orgId, caller.address);
+      }
+    });
+
+    it("needs an APPROVED org with canRegisterDid", async function () {
+      const { dids, orgs, roles, others } = reg;
+      const pending = await registerOrg(reg, others[5], ALL_CAPS, Status.PENDING);
+      await expect(dids.connect(others[5]).registerDid(pending, validDoc()))
+        .to.be.revertedWithCustomError(dids, "OrgNotApproved")
+        .withArgs(pending);
+      await orgs.connect(roles.governance).setOrgStatus(orgId, Status.SUSPENDED);
+      await expect(dids.connect(admin).registerDid(orgId, validDoc())).to.be.revertedWithCustomError(dids, "OrgNotApproved");
+      const noCap = await registerOrg(reg, others[6], { ...ALL_CAPS, canRegisterDid: false });
+      await expect(dids.connect(others[6]).registerDid(noCap, validDoc()))
+        .to.be.revertedWithCustomError(dids, "MissingCapability")
+        .withArgs(noCap);
+    });
+
+    it("allows one DID per org", async function () {
+      const { dids } = reg;
+      await dids.connect(admin).registerDid(orgId, validDoc());
+      await expect(dids.connect(admin).registerDid(orgId, validDoc()))
+        .to.be.revertedWithCustomError(dids, "DidExists")
+        .withArgs(orgId);
+    });
+  });
+
+  describe("document validation", function () {
+    async function expectInvalid(doc: Doc, error: string, args?: unknown[]): Promise<void> {
+      const tx = reg.dids.connect(admin).registerDid(orgId, doc);
+      if (args) await expect(tx).to.be.revertedWithCustomError(reg.dids, error).withArgs(...args);
+      else await expect(tx).to.be.revertedWithCustomError(reg.dids, error);
+    }
+
+    it("verification methods: 1..16, non-zero unique ids, key present and at most 1024 bytes", async function () {
+      await expectInvalid({ ...validDoc(), verificationMethods: [], authentication: [], assertionMethod: [], keyAgreement: [] }, "EmptyVerificationMethods");
+      const seventeen = Array.from({ length: 17 }, (_, i) => vm(`k${i}`));
+      await expectInvalid({ ...validDoc(), verificationMethods: seventeen }, "TooManyEntries");
+      await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2"), { ...vm("x"), id: ethers.ZeroHash }] }, "EmptyFragment");
+      await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2"), vm("key-1")] }, "DuplicateFragment", [fragment("key-1")]);
+      for (const vmType of Object.values(VmType)) {
+        await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2", 0, vmType)] }, "EmptyField");
+      }
+      await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2", 1025, VmType.Multikey)] }, "FieldTooLarge");
+      await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2", 1025, VmType.JsonWebKey)] }, "FieldTooLarge");
+
+      const sixteen = Array.from({ length: 16 }, (_, i) => vm(i === 0 ? "key-1" : i === 1 ? "key-2" : `k${i}`));
+      sixteen[2] = vm("k2", 1024, VmType.Multikey);
+      sixteen[3] = vm("k3", 1024, VmType.JsonWebKey);
+      await reg.dids.connect(admin).registerDid(orgId, { ...validDoc(), verificationMethods: sixteen });
+    });
+
+    it("relationships: at most 16, every entry is a known fragment", async function () {
+      const relationships = ["authentication", "assertionMethod", "keyAgreement", "capabilityInvocation", "capabilityDelegation"] as const;
+      for (const rel of relationships) {
+        await expectInvalid({ ...validDoc(), [rel]: [fragment("key-3")] }, "UnknownVerificationMethod", [fragment("key-3")]);
+        await expectInvalid({ ...validDoc(), [rel]: Array(17).fill(fragment("key-1")) }, "TooManyEntries");
+        await expectInvalid({ ...validDoc(), [rel]: [fragment("key-1"), fragment("key-2"), fragment("key-1")] }, "DuplicateFragment", [
+          fragment("key-1"),
+        ]);
+      }
+      const sixteen = Array.from({ length: 16 }, (_, i) => vm(`k${i}`));
+      await reg.dids.connect(admin).registerDid(orgId, {
+        ...validDoc(),
+        verificationMethods: sixteen,
+        authentication: [],
+        assertionMethod: [],
+        keyAgreement: [],
+        capabilityDelegation: sixteen.map((m) => m.id),
+      });
+    });
+
+    it("services: at most 16, non-zero unique ids, type 1..64, endpoint 1..512", async function () {
+      await expectInvalid({ ...validDoc(), services: Array.from({ length: 17 }, (_, i) => svc(`s${i}`)) }, "TooManyEntries");
+      await expectInvalid({ ...validDoc(), services: [{ ...svc("a"), id: ethers.ZeroHash }] }, "EmptyFragment");
+      await expectInvalid({ ...validDoc(), services: [svc("a"), svc("a")] }, "DuplicateFragment", [fragment("a")]);
+      await expectInvalid({ ...validDoc(), services: [svc("a", "")] }, "EmptyField");
+      await expectInvalid({ ...validDoc(), services: [svc("a", "t".repeat(65))] }, "FieldTooLarge");
+      await expectInvalid({ ...validDoc(), services: [svc("a", "t", "")] }, "EmptyField");
+      await expectInvalid({ ...validDoc(), services: [svc("a", "t", "e".repeat(513))] }, "FieldTooLarge");
+
+      const services = Array.from({ length: 16 }, (_, i) => svc(`s${i}`, "t".repeat(64), "e".repeat(512)));
+      await reg.dids.connect(admin).registerDid(orgId, { ...validDoc(), services });
+    });
+
+    it("a service id may not equal a verification method fragment", async function () {
+      await expectInvalid({ ...validDoc(), services: [svc("didcomm"), svc("key-2")] }, "DuplicateFragment", [fragment("key-2")]);
+    });
+
+    it("fragments follow the shared grammar [A-Za-z0-9._-]{1,32}, right padded with zeros", async function () {
+      const bad = [
+        "0x" + "00".repeat(31) + "01",
+        "0x61" + "00".repeat(30) + "62",
+        "0x" + "6b65792031".padEnd(64, "0"),
+        "0x" + "6b65792f31".padEnd(64, "0"),
+        "0x" + "6b6579c3a9".padEnd(64, "0"),
+        "0x" + "6b65792331".padEnd(64, "0"),
+      ];
+      for (const id of bad) {
+        await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2"), { ...vm("x"), id }] }, "InvalidFragment", [id]);
+        await expectInvalid({ ...validDoc(), services: [{ ...svc("a"), id }] }, "InvalidFragment", [id]);
+      }
+      const longest = "0x" + Buffer.from("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef").toString("hex");
+      const good = [fragment("Key_1.v2"), fragment("0"), fragment("x.y-z_9"), longest];
+      await reg.dids.connect(admin).registerDid(orgId, {
+        ...validDoc(),
+        verificationMethods: [vm("key-1"), vm("key-2"), ...good.map((id) => ({ ...vm("x"), id }))],
+      });
+    });
+
+    it("fixed size key types need their exact key length", async function () {
+      const cases: [number, number[], number][] = [
+        [VmType.Ed25519, [31, 33], 32],
+        [VmType.Secp256k1, [32, 34], 33],
+        [VmType.Bls12381G2, [95, 97], 96],
+      ];
+      for (const [vmType, wrong, right] of cases) {
+        for (const size of wrong) {
+          await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2"), vm("k", size, vmType)] }, "InvalidPublicKey");
+        }
+        if (vmType === VmType.Secp256k1) {
+          await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2"), vm("k", right, vmType)] }, "InvalidPublicKey");
+        }
+      }
+      const secp = (prefix: string): IKanonDidRegistry.VerificationMethodStruct => ({
+        id: fragment("secp"),
+        vmType: VmType.Secp256k1,
+        publicKey: prefix + "ab".repeat(32),
+      });
+      await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2"), secp("0x04")] }, "InvalidPublicKey");
+      await reg.dids.connect(admin).registerDid(orgId, {
+        ...validDoc(),
+        verificationMethods: [vm("key-1"), vm("key-2"), secp("0x02"), vm("bls", 96, VmType.Bls12381G2), vm("mk", 1, VmType.Multikey)],
+      });
+      await reg.dids.connect(admin).updateDid(orgId, {
+        ...validDoc(),
+        verificationMethods: [vm("key-1"), vm("key-2"), secp("0x03")],
+      });
+    });
+  });
+
+  describe("updateDid", function () {
+    beforeEach(async function () {
+      await reg.dids.connect(admin).registerDid(orgId, validDoc());
+    });
+
+    it("replaces the whole document", async function () {
+      const { dids } = reg;
+      const doc: Doc = {
+        verificationMethods: [vm("key-9")],
+        authentication: [fragment("key-9")],
+        assertionMethod: [],
+        keyAgreement: [],
+        capabilityInvocation: [],
+        capabilityDelegation: [],
+        services: [],
+      };
+      await expect(dids.connect(admin).updateDid(orgId, doc)).to.emit(dids, "DidUpdated").withArgs(orgId);
+      const rec = await dids.getDid(orgId);
+      expect(rec.doc.verificationMethods.length).to.equal(1);
+      expect(rec.doc.verificationMethods[0].id).to.equal(fragment("key-9"));
+      expect(rec.doc.assertionMethod.length).to.equal(0);
+      expect(rec.doc.services.length).to.equal(0);
+    });
+
+    it("is org admin only", async function () {
+      const { dids } = reg;
+      await expect(dids.connect(member).updateDid(orgId, validDoc()))
+        .to.be.revertedWithCustomError(dids, "NotOrgAdmin")
+        .withArgs(orgId, member.address);
+    });
+
+    it("works while the DID is PENDING or APPROVED, for key rotation", async function () {
+      const { dids, roles } = reg;
+      expect((await dids.getDid(orgId)).status).to.equal(Status.PENDING);
+      await expect(dids.connect(admin).updateDid(orgId, validDoc())).to.emit(dids, "DidUpdated").withArgs(orgId);
+      await dids.connect(roles.governance).setDidStatus(orgId, Status.APPROVED);
+      await expect(dids.connect(admin).updateDid(orgId, validDoc())).to.emit(dids, "DidUpdated").withArgs(orgId);
+    });
+
+    it("needs an APPROVED org and a PENDING or APPROVED DID", async function () {
+      const { dids, orgs, roles, others } = reg;
+      await orgs.connect(roles.governance).setOrgStatus(orgId, Status.SUSPENDED);
+      await expect(dids.connect(admin).updateDid(orgId, validDoc())).to.be.revertedWithCustomError(dids, "OrgNotApproved");
+      await orgs.connect(roles.governance).setOrgStatus(orgId, Status.APPROVED);
+      const gov = dids.connect(roles.governance);
+      await gov.setDidStatus(orgId, Status.APPROVED);
+      for (const status of [Status.SUSPENDED, Status.ARCHIVED, Status.REVOKED]) {
+        await gov.setDidStatus(orgId, status);
+        await expect(dids.connect(admin).updateDid(orgId, validDoc()))
+          .to.be.revertedWithCustomError(dids, "DidNotActive")
+          .withArgs(orgId);
+        if (status === Status.SUSPENDED) await gov.setDidStatus(orgId, Status.APPROVED);
+      }
+      const noDid = await registerOrg(reg, others[5]);
+      await expect(dids.connect(others[5]).updateDid(noDid, validDoc()))
+        .to.be.revertedWithCustomError(dids, "DidNotFound")
+        .withArgs(noDid);
+    });
+
+    it("validates the new document", async function () {
+      await expect(reg.dids.connect(admin).updateDid(orgId, { ...validDoc(), authentication: [fragment("nope")] }))
+        .to.be.revertedWithCustomError(reg.dids, "UnknownVerificationMethod");
+    });
+  });
+
+  describe("status", function () {
+    it("the org admin has no deactivateDid, only governance changes status", async function () {
+      const { dids } = reg;
+      expect((dids.interface as Interface).getFunction("deactivateDid")).to.equal(null);
+      await dids.connect(admin).registerDid(orgId, validDoc());
+      for (const to of [Status.APPROVED, Status.ARCHIVED, Status.REVOKED]) {
+        await expect(dids.connect(admin).setDidStatus(orgId, to)).to.be.revertedWithCustomError(
+          dids,
+          "AccessControlUnauthorizedAccount",
+        );
+      }
+      expect((await dids.getDid(orgId)).status).to.equal(Status.PENDING);
+    });
+
+    it("setDidStatus is GOVERNANCE_ROLE and follows the table", async function () {
+      const { dids, roles } = reg;
+      await expect(dids.connect(roles.governance).setDidStatus(orgId, Status.SUSPENDED)).to.be.revertedWithCustomError(
+        dids,
+        "DidNotFound",
+      );
+      await dids.connect(admin).registerDid(orgId, validDoc());
+      await expect(dids.connect(admin).setDidStatus(orgId, Status.APPROVED)).to.be.revertedWithCustomError(
+        dids,
+        "AccessControlUnauthorizedAccount",
+      );
+      const gov = dids.connect(roles.governance);
+      await expect(gov.setDidStatus(orgId, Status.SUSPENDED))
+        .to.be.revertedWithCustomError(dids, "InvalidTransition")
+        .withArgs(Status.PENDING, Status.SUSPENDED);
+      await expect(gov.setDidStatus(orgId, Status.APPROVED))
+        .to.emit(dids, "DidStatusChanged")
+        .withArgs(orgId, Status.PENDING, Status.APPROVED, true);
+      await expect(gov.setDidStatus(orgId, Status.SUSPENDED))
+        .to.emit(dids, "DidStatusChanged")
+        .withArgs(orgId, Status.APPROVED, Status.SUSPENDED, true);
+      await expect(gov.setDidStatus(orgId, Status.PENDING))
+        .to.be.revertedWithCustomError(dids, "InvalidTransition")
+        .withArgs(Status.SUSPENDED, Status.PENDING);
+      await gov.setDidStatus(orgId, Status.APPROVED);
+      await gov.setDidStatus(orgId, Status.ARCHIVED);
+      await expect(gov.setDidStatus(orgId, Status.APPROVED))
+        .to.be.revertedWithCustomError(dids, "InvalidTransition")
+        .withArgs(Status.ARCHIVED, Status.APPROVED);
+    });
+
+    it("governance can reject a PENDING DID and revoke an ARCHIVED one", async function () {
+      const { dids, roles, others } = reg;
+      const gov = dids.connect(roles.governance);
+      await dids.connect(admin).registerDid(orgId, validDoc());
+      await expect(gov.setDidStatus(orgId, Status.REVOKED))
+        .to.emit(dids, "DidStatusChanged")
+        .withArgs(orgId, Status.PENDING, Status.REVOKED, true);
+
+      const other = await registerOrg(reg, others[5]);
+      await dids.connect(others[5]).registerDid(other, validDoc());
+      await gov.setDidStatus(other, Status.APPROVED);
+      await gov.setDidStatus(other, Status.ARCHIVED);
+      await expect(gov.setDidStatus(other, Status.REVOKED))
+        .to.emit(dids, "DidStatusChanged")
+        .withArgs(other, Status.ARCHIVED, Status.REVOKED, true);
+    });
+
+    it("stateOf reports NONE for a missing DID with the org status", async function () {
+      const { dids, orgs, roles } = reg;
+      await orgs.connect(roles.governance).setOrgStatus(orgId, Status.SUSPENDED);
+      expect(await dids.stateOf(orgId)).to.deep.equal([BigInt(Status.NONE), BigInt(Status.SUSPENDED)]);
+      expect(await dids.stateOf(uuidV4())).to.deep.equal([BigInt(Status.NONE), BigInt(Status.NONE)]);
+      await expect(dids.getDid(orgId)).to.be.revertedWithCustomError(dids, "DidNotFound").withArgs(orgId);
+      expect(await dids.exists(orgId)).to.equal(false);
+    });
+
+    it("a new admin controls the DID and the old one does not", async function () {
+      const { dids, orgs } = reg;
+      await dids.connect(admin).registerDid(orgId, validDoc());
+      await orgs.connect(admin).transferAdmin(orgId, member.address);
+      await orgs.connect(member).acceptAdmin(orgId);
+      await expect(dids.connect(admin).updateDid(orgId, validDoc())).to.be.revertedWithCustomError(dids, "NotOrgAdmin");
+      await dids.connect(member).updateDid(orgId, validDoc());
+    });
+  });
+
+  describe("pause", function () {
+    it("blocks every write", async function () {
+      const { dids, roles, others } = reg;
+      await dids.connect(admin).registerDid(orgId, validDoc());
+      await expectPauseRoles(dids, roles, others[5]);
+      const calls = [
+        () => dids.connect(admin).registerDid(orgId, validDoc()),
+        () => dids.connect(admin).updateDid(orgId, validDoc()),
+        () => dids.connect(roles.governance).setDidStatus(orgId, Status.APPROVED),
+        () => dids.connect(roles.governance).setDidApprovalRequired(false),
+      ];
+      for (const call of calls) await expect(call()).to.be.revertedWithCustomError(dids, "EnforcedPause");
+      await unpause(dids, roles);
+      await dids.connect(admin).updateDid(orgId, validDoc());
+    });
+  });
+
+  describe("upgrades and storage", function () {
+    it("only UPGRADER_ROLE upgrades", async function () {
+      await reg.dids.connect(admin).registerDid(orgId, validDoc());
+      await expectUpgradeOnlyByUpgrader("KanonDidRegistry", reg.dids, reg.roles, reg.others[5]);
+      expect((await reg.dids.getDid(orgId)).status).to.equal(Status.PENDING);
+      expect(await reg.dids.didApprovalRequired()).to.equal(true);
+    });
+
+    it("uses the ERC-7201 slot", async function () {
+      const slot = erc7201Slot("kanon.v2.KanonDidRegistry");
+      expect(slot).to.equal("0x19f1caba4fb405c99cf28ac98695af6a6db8e13e2373ab361ce68179cba3d000");
+      expect(await storageAt(reg.dids, slot)).to.equal(addressWord(await reg.orgs.getAddress()));
+      expect(BigInt(await storageAt(reg.dids, slotOffset(slot, 2)))).to.equal(1n);
+    });
+  });
+});

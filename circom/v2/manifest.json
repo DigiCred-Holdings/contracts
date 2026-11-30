@@ -1,0 +1,22 @@
+{
+  "circuit": "kanon_nonrev_v2",
+  "circuitId": 1,
+  "dev": true,
+  "vkeyHash": "0x5ffefe758dfc7e4cb68a6a11cd8c6b8cedb3a40afb9548f89af638fa68522dfa",
+  "zkeySha256": "b4ff92a5241515957b01f205e73183dffd51b7d5d15b8dc233ddc00726fc6b48",
+  "wasmSha256": "15e9e4e411d699344e1a8d82e25d0506656dc13e7166d8e2645bda79a37c1b99",
+  "r1csSha256": "4fa36c83fd3c2883e572e10ead1c45eee36f8e2d01a63e6de79919c7b9dd9ce6",
+  "circomSha256": "788e604b4b230dcbd34004c9e3548ffd808990d5642362c8eb40e1cb7748aca5",
+  "files": {
+    "zkey": "kanon_nonrev_v2_DEV.zkey",
+    "wasm": "kanon_nonrev_v2_js/kanon_nonrev_v2.wasm",
+    "r1cs": "kanon_nonrev_v2.r1cs",
+    "vkey": "kanon_nonrev_v2_DEV.vkey.json"
+  },
+  "compiler": "circom2@0.2.23 (circom 2.2.3) --O2",
+  "snarkjs": "0.7.6",
+  "constraints": 9694,
+  "wires": 9731,
+  "publicInputs": 6,
+  "privateInputs": 66
+}

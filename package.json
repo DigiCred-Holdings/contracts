@@ -5,10 +5,17 @@
   "description": "W3C-compliant SSI protocol with two-tier credential gating (one-time-use + Halo2-KZG SNARK). Phase 1 implementation.",
   "scripts": {
     "build": "hardhat compile",
-    "test": "hardhat test",
+    "test": "hardhat test test/*.test.ts test/property/*.ts test/v2/*.test.ts",
+    "test:v2": "hardhat test test/v2/*.test.ts",
+    "build:circuit": "bash circom/v2/build.sh",
+    "test:circuit": "mocha -r ts-node/register --exit --timeout 600000 'test/v2/circuit/*.test.ts'",
+    "test:all": "npm test && npm run test:circuit",
     "test:gas": "REPORT_GAS=true hardhat test",
     "coverage": "hardhat coverage",
+    "coverage:v2": "NODE_OPTIONS=--max-old-space-size=8192 hardhat coverage --testfiles 'test/v2/*.test.ts' && ts-node scripts/check-coverage.ts",
     "lint": "solhint 'contracts/**/*.sol'",
+    "lint:v2": "solhint --max-warnings 0 'contracts/v2/**/*.sol'",
+    "validate:upgrades:v2": "sh scripts/validate-upgrades-v2.sh",
     "clean": "hardhat clean && rm -rf cache artifacts typechain-types",
     "deploy:local": "hardhat run scripts/deploy.ts --network besu-local",
     "seed:local": "hardhat run scripts/seed-dev-data.ts --network besu-local",
@@ -40,6 +47,7 @@
     "@openzeppelin/contracts": "^5.1.0",
     "@openzeppelin/contracts-upgradeable": "^5.1.0",
     "@zk-kit/imt": "2.0.0-beta.5",
-    "@zk-kit/imt.sol": "2.0.0-beta.12"
+    "@zk-kit/imt.sol": "2.0.0-beta.12",
+    "poseidon-solidity": "0.0.5"
   }
 }
