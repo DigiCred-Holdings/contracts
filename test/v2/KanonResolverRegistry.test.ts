@@ -25,10 +25,9 @@ async function fixture(): Promise<Fixture> {
   )) as unknown as KanonResolverRegistry;
   await resolver.waitForDeployment();
 
-  const mock = await deployMockOrgSource();
   const roles = await roleAddresses({ admin, upgrader, config: admin, governance: admin, pauser });
   const infoFor = async (name: string): Promise<KanonVdrInfo> =>
-    deployVdrInfo(name, roles, await mock.getAddress());
+    deployVdrInfo(name, roles, await (await deployMockOrgSource()).getAddress());
 
   return { resolver, admin, registrar, upgrader, pauser, other, infoFor };
 }
@@ -176,6 +175,31 @@ describe("v2 KanonResolverRegistry", () => {
         resolver.connect(registrar).registerVdr("wyedu", info, "x".repeat(513)),
       ).to.be.revertedWithCustomError(resolver, "InvalidMetadataURI");
       await resolver.connect(registrar).registerVdr("wyedu", info, "x".repeat(512));
+    });
+
+    it("refuses a second name for a contract another VDR claimed (SC-010)", async () => {
+      const { resolver, registrar, admin, upgrader, pauser, infoFor } = await loadFixture(fixture);
+      const roles = await roleAddresses({ admin, upgrader, config: admin, governance: admin, pauser });
+      const org = await (await deployMockOrgSource()).getAddress();
+      const wyedu = await deployVdrInfo("wyedu", roles, org);
+      await resolver.connect(registrar).registerVdr("wyedu", wyedu, "");
+      expect(await resolver.claimedBy(await wyedu.getAddress())).to.equal(ethers.id("wyedu"));
+      expect(await resolver.claimedBy(org)).to.equal(ethers.id("wyedu"));
+
+      const alias = await deployVdrInfo("nyedu", roles, org);
+      await expect(resolver.connect(registrar).registerVdr("nyedu", alias, ""))
+        .to.be.revertedWithCustomError(resolver, "ContractClaimed")
+        .withArgs(org, ethers.id("wyedu"));
+
+      const sameGov = await deployVdrInfo("ncedu", roles, await (await deployMockOrgSource()).getAddress());
+      const g = await wyedu.governance();
+      await sameGov.connect(admin).setGovernance({ governor: g.governor, timelock: g.timelock, membership: g.membership });
+      await expect(resolver.connect(registrar).registerVdr("ncedu", sameGov, ""))
+        .to.be.revertedWithCustomError(resolver, "ContractClaimed")
+        .withArgs(g.governor, ethers.id("wyedu"));
+      expect(await resolver.exists("nyedu")).to.equal(false);
+      expect(await resolver.exists("ncedu")).to.equal(false);
+      await resolver.connect(registrar).registerVdr("ncedu", await infoFor("ncedu"), "");
     });
 
     it("rejects an info address that is not a VDR info contract", async () => {

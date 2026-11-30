@@ -28,6 +28,7 @@ contract KanonResolverRegistry is
     struct ResolverStorage {
         mapping(bytes32 nameHash => Vdr) vdrs;
         string[] names;
+        mapping(address account => bytes32 nameHash) claimedBy;
     }
 
     // keccak256(abi.encode(uint256(keccak256("kanon.v2.KanonResolverRegistry")) - 1)) & ~bytes32(uint256(0xff))
@@ -68,6 +69,7 @@ contract KanonResolverRegistry is
         _requireMetadataURI(metadataURI);
         string memory reported = IKanonVdrInfo(info).vdrName();
         if (keccak256(bytes(reported)) != nameHash) revert InfoNameMismatch(name, reported);
+        _claimContractSet($, info, nameHash);
 
         uint64 nowTs = uint64(block.timestamp);
         $.vdrs[nameHash] =
@@ -121,6 +123,10 @@ contract KanonResolverRegistry is
         return vdr.info;
     }
 
+    function claimedBy(address account) external view returns (bytes32) {
+        return _storage().claimedBy[account];
+    }
+
     function vdrCount() external view returns (uint256) {
         return _storage().names.length;
     }
@@ -143,6 +149,29 @@ contract KanonResolverRegistry is
         nameHash = keccak256(bytes(name));
         vdr = _storage().vdrs[nameHash];
         if (vdr.info == address(0)) revert VdrNotFound(name);
+    }
+
+    /// Info can repoint its registries later through Kanon CONFIG, which this can't see, so members still re-run
+    /// verify-vdr before voting on setRegistries or setGovernance.
+    function _claimContractSet(ResolverStorage storage $, address info, bytes32 nameHash) private {
+        IKanonVdrInfo.Registries memory r = IKanonVdrInfo(info).registries();
+        IKanonVdrInfo.Governance memory g = IKanonVdrInfo(info).governance();
+        address[9] memory set = [
+            info,
+            r.orgRegistry,
+            r.didRegistry,
+            r.schemaRegistry,
+            r.credDefRegistry,
+            r.revocationRegistry,
+            g.governor,
+            g.timelock,
+            g.membership
+        ];
+        for (uint256 i = 0; i < set.length; ++i) {
+            bytes32 owner = $.claimedBy[set[i]];
+            if (owner != bytes32(0) && owner != nameHash) revert ContractClaimed(set[i], owner);
+            $.claimedBy[set[i]] = nameHash;
+        }
     }
 
     function _requireMetadataURI(string calldata metadataURI) private pure {

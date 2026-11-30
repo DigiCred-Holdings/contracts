@@ -20,12 +20,15 @@ interface IKanonResolverRegistry {
     error InfoNameMismatch(string expected, string got);
     error InvalidMetadataURI();
     error IndexOutOfRange(uint256 index, uint256 length);
+    error ContractClaimed(address account, bytes32 nameHash);
 
     event VdrRegistered(bytes32 indexed nameHash, string name, address indexed info, string metadataURI);
     event VdrActiveSet(bytes32 indexed nameHash, string name, bool active);
     event VdrMetadataSet(bytes32 indexed nameHash, string name, string metadataURI);
 
-    /// REGISTRAR_ROLE. `info` is write-once and must report the same vdrName(). The VDR starts active.
+    /// REGISTRAR_ROLE. `info` is write-once and must report the same vdrName(). The VDR starts active. The info address
+    /// and every registry and governance address it reports are claimed for this name, and an address another VDR
+    /// claimed reverts ContractClaimed (SC-010).
     function registerVdr(string calldata name, address info, string calldata metadataURI) external;
 
     /// REGISTRAR_ROLE.
@@ -40,6 +43,9 @@ interface IKanonResolverRegistry {
 
     /// Reverts VdrNotFound. Does not check `active`, callers must.
     function infoOf(string calldata name) external view returns (address);
+
+    /// The name hash of the VDR that claimed `account` at registerVdr, or zero.
+    function claimedBy(address account) external view returns (bytes32);
 
     function vdrCount() external view returns (uint256);
     function nameAt(uint256 index) external view returns (string memory);
