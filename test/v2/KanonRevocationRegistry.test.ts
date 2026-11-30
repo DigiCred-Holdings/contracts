@@ -485,6 +485,37 @@ describe("KanonRevocationRegistry", function () {
       expect(await acceptable(before)).to.equal(false);
       expect(await acceptable(await root())).to.equal(true);
     });
+
+    it("raising graceSeconds does not bring back a root its revoke already closed (REV-015)", async function () {
+      await insert([randomLeaf(), randomLeaf()]);
+      const before = await root();
+      await revoke([0]);
+      const t = await latestTimestamp();
+      await time.increaseTo(t + 120);
+      expect(await acceptable(before)).to.equal(false);
+      await reg.revocations.connect(reg.roles.config).setGraceSeconds(600);
+      expect(await acceptable(before)).to.equal(false);
+
+      const open = await root();
+      await revoke([1]);
+      const t2 = await latestTimestamp();
+      await time.increaseTo(t2 + 600);
+      expect(await acceptable(open)).to.equal(true);
+      await time.increaseTo(t2 + 601);
+      expect(await acceptable(open)).to.equal(false);
+    });
+
+    it("lowering graceSeconds cuts an open window at once", async function () {
+      await insert([randomLeaf(), randomLeaf()]);
+      const before = await root();
+      await revoke([0]);
+      const t = await latestTimestamp();
+      await reg.revocations.connect(reg.roles.config).setGraceSeconds(10);
+      await time.increaseTo(t + 10);
+      expect(await acceptable(before)).to.equal(true);
+      await time.increaseTo(t + 11);
+      expect(await acceptable(before)).to.equal(false);
+    });
   });
 
   describe("revoke", function () {

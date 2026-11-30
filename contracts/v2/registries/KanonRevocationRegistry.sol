@@ -30,6 +30,8 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         mapping(bytes32 => mapping(uint256 => uint64)) rootEpochPlusOne;
         // start time of every epoch after 0, so each root keeps graceSeconds after the revoke that ended its epoch
         mapping(bytes32 => mapping(uint64 => uint64)) epochStartedAt;
+        // start time plus the grace in force then, so a later grace raise can't reopen roots it already closed
+        mapping(bytes32 => mapping(uint64 => uint64)) epochGraceEndsAt;
     }
 
     // keccak256(abi.encode(uint256(keccak256("kanon.v2.KanonRevocationRegistry")) - 1)) & ~bytes32(uint256(0xff))
@@ -147,6 +149,7 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         reg.revEpoch += 1;
         reg.revEpochStartedAt = uint64(block.timestamp);
         s.epochStartedAt[key][reg.revEpoch] = uint64(block.timestamp);
+        s.epochGraceEndsAt[key][reg.revEpoch] = uint64(block.timestamp) + s.graceSeconds;
         reg.revokedCount += changed;
         _commit(s, reg, key, dirty, changed);
     }
@@ -346,9 +349,12 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         if (e == 0) return false;
         uint64 epoch = e - 1;
         if (epoch == reg.revEpoch) return true;
-        // epoch < revEpoch here, and start times only grow, so a leaf revoked at t is in no accepted root after t + grace
+        // epoch < revEpoch here, and start times only grow, so a leaf revoked at t is in no accepted root after t + grace.
+        // A grace cut applies at once, a raise only to later revokes.
+        uint256 endsAt = uint256(s.epochStartedAt[key][epoch + 1]) + s.graceSeconds;
+        uint256 endsAtRevoke = s.epochGraceEndsAt[key][epoch + 1];
         // slither-disable-next-line timestamp
-        return block.timestamp <= uint256(s.epochStartedAt[key][epoch + 1]) + s.graceSeconds;
+        return block.timestamp <= (endsAtRevoke < endsAt ? endsAtRevoke : endsAt);
     }
 
     function _setVerifier(RevocationStorage storage s, uint32 circuit, IKanonNrVerifier verifier) private {
