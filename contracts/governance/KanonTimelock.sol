@@ -20,5 +20,10 @@ contract KanonTimelock is TimelockController {
         address[] memory proposers,
         address[] memory executors,
         address admin
-    ) TimelockController(minDelay, proposers, executors, admin) {}
+    ) TimelockController(minDelay, proposers, executors, admin) {
+        // OZ also makes every proposer a canceller. v2 has no cancel of a queued proposal (GOV-019).
+        for (uint256 i = 0; i < proposers.length; ++i) {
+            _revokeRole(CANCELLER_ROLE, proposers[i]);
+        }
+    }
 }

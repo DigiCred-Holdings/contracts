@@ -228,6 +228,52 @@ describe("v2 deployVdr", function () {
     expect(problems.some((x) => /^vdrGovernor .*not the audited .*KanonGovernor build/.test(x))).to.equal(true);
   });
 
+  it("verify-vdr flags a timelock call scheduled outside the Governor even after the role is gone", async () => {
+    const [, m1, m2, outsider, pauser, m3] = await ethers.getSigners();
+    const verifier = await deployMockVerifier();
+    const kanon = await deployKanon({ ...KANON_TIMING, pauser: pauser.address, members: [m1.address, m2.address, m3.address] });
+    const vdr = await deployVdr({
+      ...VOTING,
+      kanon,
+      name: "wyedu",
+      governanceOrgId: GOVERNANCE_ORG_ID,
+      governanceOrgName: "Wyoming Education Governance",
+      endpoint: "https://governance.wyedu.example",
+      members: [m1.address, m2.address, m3.address],
+      pauser: pauser.address,
+      verifier: await verifier.getAddress(),
+    });
+    const kanonTimelock = await kanon.timelock.getAddress();
+    const vetAt = (): Promise<string[]> => vetVdr({ info: infoAddress, kanonTimelock, pauser: pauser.address });
+    const infoAddress = await vdr.info.getAddress();
+    const orgs = vdr.registries.orgRegistry as unknown as KanonOrgRegistry;
+    const orgsAddr = await orgs.getAddress();
+    await proposeAndExecute(
+      vdr.governor,
+      [orgsAddr],
+      [0n],
+      [orgs.interface.encodeFunctionData("registerOrg", [uuidV4(), m1.address, "School", ALL_CAPS, Status.APPROVED])],
+      "Register a school",
+      [m1, m2],
+    );
+    expect(await vetAt()).to.deep.equal([]);
+
+    const vdrTimelock = await vdr.timelock.getAddress();
+    const proposer = await vdr.timelock.PROPOSER_ROLE();
+    await ethers.provider.send("hardhat_impersonateAccount", [vdrTimelock]);
+    await ethers.provider.send("hardhat_setBalance", [vdrTimelock, "0x56BC75E2D63100000"]);
+    const asTimelock = vdr.timelock.connect(await ethers.getSigner(vdrTimelock));
+    await asTimelock.grantRole(proposer, outsider.address);
+    const bomb = vdr.timelock.interface.encodeFunctionData("grantRole", [proposer, outsider.address]);
+    await vdr.timelock.connect(outsider).schedule(vdrTimelock, 0n, bomb, ethers.ZeroHash, ethers.ZeroHash, 3600n);
+    await asTimelock.revokeRole(proposer, outsider.address);
+    await ethers.provider.send("hardhat_stopImpersonatingAccount", [vdrTimelock]);
+
+    const problems = await vetAt();
+    expect(problems).to.have.length(1);
+    expect(problems[0]).to.match(/^vdrTimelock .*operation 0x[0-9a-f]{64} \(pending, target .*selector 0x2f2ff15d\) was scheduled outside the Governor/);
+  });
+
   it("verify-vdr flags a foreign VDR timelock and a Governor wired to another timelock or membership", async () => {
     const [deployer, m1, m2, m3, pauser] = await ethers.getSigners();
     const verifier = await deployMockVerifier();
@@ -277,7 +323,7 @@ describe("v2 deployVdr", function () {
     problems = await vetWith({ governor: wrongTimelockAddress, timelock, membership });
     expect(problems).to.include(`vdrGovernor ${wrongTimelockAddress}: timelock() is ${await otherTimelock.getAddress()}, expected ${timelock}`);
 
-    const otherMembership = await ethers.deployContract("KanonMembership", ["m", "M", deployer.address]);
+    const otherMembership = await ethers.deployContract("KanonMembership", ["m", "M", deployer.address, []]);
     const wrongToken = await ethers.deployContract("KanonGovernor", ["g", await otherMembership.getAddress(), timelock, 1, 5, 51]);
     const wrongTokenAddress = await wrongToken.getAddress();
     problems = await vetWith({ governor: wrongTokenAddress, timelock, membership });
@@ -292,7 +338,7 @@ describe("v2 deployVdr", function () {
       `vdrMembership ${votesAddress}: not the audited contracts/v2/governance/KanonMembership.sol:KanonMembership build`,
     ]);
 
-    const eoaOwned = await ethers.deployContract("KanonMembership", ["m", "M", deployer.address]);
+    const eoaOwned = await ethers.deployContract("KanonMembership", ["m", "M", deployer.address, []]);
     const eoaOwnedAddress = await eoaOwned.getAddress();
     for (const m of [m1, m2]) await eoaOwned.mint(m.address);
     const onEoaOwned = await ethers.deployContract("KanonGovernor", ["g", eoaOwnedAddress, timelock, 1, 5, 51]);
@@ -300,6 +346,18 @@ describe("v2 deployVdr", function () {
     expect(problems.filter((x) => x.startsWith("vdrMembership"))).to.deep.equal([
       `vdrMembership ${eoaOwnedAddress}: owner() is ${deployer.address}, expected ${timelock}`,
       `vdrMembership ${eoaOwnedAddress}: 2 members, expected at least 3`,
+    ]);
+
+    const pending = await ethers.deployContract("KanonMembership", ["m", "M", timelock, [m1.address, m2.address, m3.address]]);
+    const pendingAddress = await pending.getAddress();
+    await ethers.provider.send("hardhat_impersonateAccount", [timelock]);
+    await ethers.provider.send("hardhat_setBalance", [timelock, "0x56BC75E2D63100000"]);
+    await pending.connect(await ethers.getSigner(timelock)).transferOwnership(deployer.address);
+    await ethers.provider.send("hardhat_stopImpersonatingAccount", [timelock]);
+    const onPending = await ethers.deployContract("KanonGovernor", ["g", pendingAddress, timelock, 1, 5, 51]);
+    problems = await vetWith({ governor: await onPending.getAddress(), timelock, membership: pendingAddress });
+    expect(problems.filter((x) => x.startsWith("vdrMembership"))).to.deep.equal([
+      `vdrMembership ${pendingAddress}: pendingOwner() is ${deployer.address}, expected none`,
     ]);
 
     expect(await vetWith({ governor, timelock, membership })).to.deep.equal([]);

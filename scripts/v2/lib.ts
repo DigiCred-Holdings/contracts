@@ -1,6 +1,6 @@
 import { ethers, network } from "hardhat";
 import { mine, time } from "@nomicfoundation/hardhat-network-helpers";
-import { BytesLike, Provider, Signer, ZeroAddress, getAddress } from "ethers";
+import { BytesLike, Provider, Signer, ZeroAddress, getAddress, getCreateAddress } from "ethers";
 import { KanonGovernor, KanonMembership, KanonTimelock } from "../../typechain-types";
 
 // Chains where a verifier with IS_DEV() == true may be deployed. Never add 55055 or the production chain.
@@ -65,53 +65,62 @@ export interface GovernanceDeployment {
   governor: KanonGovernor;
 }
 
+/**
+ * The deployer never holds a role: the membership mints its members in its constructor and is owned by the timelock
+ * from the start, and the timelock has no admin but itself, with the Governor as its only proposer. Both addresses are
+ * predicted from the deployer nonce, since the membership needs the timelock and the timelock needs the Governor.
+ */
 export async function deployGovernance(p: GovernanceParams): Promise<GovernanceDeployment> {
   requireMinMembers(p.members);
   const [deployer] = await ethers.getSigners();
-  const deployerAddress = await deployer.getAddress();
+  const from = await deployer.getAddress();
+  const nonce = await deployer.getNonce("pending");
+  const predicted = {
+    membership: getCreateAddress({ from, nonce }),
+    timelock: getCreateAddress({ from, nonce: nonce + 1 }),
+    governor: getCreateAddress({ from, nonce: nonce + 2 }),
+  };
 
   const membership = await ethers.deployContract("KanonMembership", [
     `${p.name} Membership`,
     p.symbol,
-    deployerAddress,
+    predicted.timelock,
+    p.members,
   ]);
   await membership.waitForDeployment();
-  for (const member of p.members) {
-    await (await membership.mint(member)).wait();
-  }
-
   const timelock = await ethers.deployContract("KanonTimelock", [
     p.timelockDelay,
-    [],
+    [predicted.governor],
     [ZeroAddress],
-    deployerAddress,
+    ZeroAddress,
   ]);
   await timelock.waitForDeployment();
-
   const governor = await ethers.deployContract("KanonGovernor", [
     `${p.name} Governor`,
-    await membership.getAddress(),
-    await timelock.getAddress(),
+    predicted.membership,
+    predicted.timelock,
     p.votingDelay,
     p.votingPeriod,
     p.quorumPercent,
   ]);
   await governor.waitForDeployment();
 
-  const governorAddress = await governor.getAddress();
-  await (await timelock.grantRole(await timelock.PROPOSER_ROLE(), governorAddress)).wait();
+  const got = {
+    membership: await membership.getAddress(),
+    timelock: await timelock.getAddress(),
+    governor: await governor.getAddress(),
+  };
+  for (const key of Object.keys(predicted) as (keyof typeof predicted)[]) {
+    if (getAddress(got[key]) !== getAddress(predicted[key])) {
+      throw new Error(`${key} deployed at ${got[key]}, not the predicted ${predicted[key]}, another tx used the deployer nonce`);
+    }
+  }
 
   return {
     membership: membership as unknown as KanonMembership,
     timelock: timelock as unknown as KanonTimelock,
     governor: governor as unknown as KanonGovernor,
   };
-}
-
-export async function handOverGovernance(g: GovernanceDeployment): Promise<void> {
-  const [deployer] = await ethers.getSigners();
-  await (await g.membership.transferOwnership(await g.timelock.getAddress())).wait();
-  await (await g.timelock.renounceRole(await g.timelock.DEFAULT_ADMIN_ROLE(), await deployer.getAddress())).wait();
 }
 
 export const DEPLOY_ALLOWLIST_ADDRESS = "0x0000000000000000000000000000000000008888";

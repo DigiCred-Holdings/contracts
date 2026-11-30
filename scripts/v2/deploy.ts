@@ -6,7 +6,6 @@ import {
   VotingParams,
   deployGovernance,
   handOverDeployAllowlist,
-  handOverGovernance,
   proposeAndExecute,
   requireDeployAllowlistOwner,
   requireDeployableChain,
@@ -90,7 +89,6 @@ export async function deployKanon(p: DeployKanonParams): Promise<KanonDeployment
     timelock,
     p.pauser,
   ])) as unknown as KanonResolverRegistry;
-  await handOverGovernance(gov);
   // the bootstrap signer stays a deployer, so deployVdr and later creates still work after this
   const deployAllowlistHandedOver = await handOverDeployAllowlist(timelock);
   const hasherAt = (await ethers.getContractAt("IPoseidonT4", await hasher.getAddress())) as unknown as IPoseidonT4;
@@ -152,7 +150,6 @@ export async function deployVdr(p: DeployVdrParams): Promise<VdrDeployment> {
     p.endpoint,
   ])) as unknown as KanonVdrInfo;
 
-  await handOverGovernance(gov);
   return { ...gov, name: p.name, registries, info };
 }
 

@@ -59,30 +59,62 @@ export function mask(code: string, refs: { start: number; length: number }[]): s
   return ethers.hexlify(bytes);
 }
 
+export async function pagedLogs(address: string, topics: (string | string[] | null)[]): Promise<ethers.Log[]> {
+  const out: ethers.Log[] = [];
+  const latest = await ethers.provider.getBlockNumber();
+  for (let from = 0; from <= latest; from += LOG_PAGE) {
+    out.push(...(await ethers.provider.getLogs({ address, fromBlock: from, toBlock: Math.min(from + LOG_PAGE - 1, latest), topics })));
+  }
+  return out;
+}
+
 export async function roleHolders(target: string): Promise<Map<string, Set<string>>> {
   const iface = new ethers.Interface([
     "event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender)",
     "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)",
   ]);
   const holders = new Map<string, Set<string>>();
-  const latest = await ethers.provider.getBlockNumber();
-  for (let from = 0; from <= latest; from += LOG_PAGE) {
-    const logs = await ethers.provider.getLogs({
-      address: target,
-      fromBlock: from,
-      toBlock: Math.min(from + LOG_PAGE - 1, latest),
-      topics: [[iface.getEvent("RoleGranted")!.topicHash, iface.getEvent("RoleRevoked")!.topicHash]],
-    });
-    for (const log of logs) {
-      const parsed = iface.parseLog(log)!;
-      const role = parsed.args.role as string;
-      const set = holders.get(role) ?? new Set<string>();
-      if (parsed.name === "RoleGranted") set.add(getAddress(parsed.args.account as string));
-      else set.delete(getAddress(parsed.args.account as string));
-      holders.set(role, set);
-    }
+  const logs = await pagedLogs(target, [[iface.getEvent("RoleGranted")!.topicHash, iface.getEvent("RoleRevoked")!.topicHash]]);
+  for (const log of logs) {
+    const parsed = iface.parseLog(log)!;
+    const role = parsed.args.role as string;
+    const set = holders.get(role) ?? new Set<string>();
+    if (parsed.name === "RoleGranted") set.add(getAddress(parsed.args.account as string));
+    else set.delete(getAddress(parsed.args.account as string));
+    holders.set(role, set);
   }
   return holders;
+}
+
+const TIMELOCK_EVENTS = new ethers.Interface([
+  "event CallScheduled(bytes32 indexed id, uint256 indexed index, address target, uint256 value, bytes data, bytes32 predecessor, uint256 delay)",
+]);
+const PROPOSAL_QUEUED = id("ProposalQueued(uint256,uint256)");
+
+/**
+ * Every operation the timelock ever scheduled must come from a Governor queue. One scheduled any other way (by a
+ * bootstrap PROPOSER that was revoked later) survives the role cleanup and anyone can execute it when it is ready.
+ */
+export async function strayOperations(timelock: string, governor: string, label: string): Promise<string[]> {
+  const problems: string[] = [];
+  const contract = await ethers.getContractAt("KanonTimelock", timelock);
+  const seen = new Set<string>();
+  for (const log of await pagedLogs(timelock, [TIMELOCK_EVENTS.getEvent("CallScheduled")!.topicHash])) {
+    const parsed = TIMELOCK_EVENTS.parseLog(log)!;
+    const opId = parsed.args.id as string;
+    if (seen.has(opId)) continue;
+    seen.add(opId);
+    const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
+    const queued = receipt?.logs.some((l) => getAddress(l.address) === getAddress(governor) && l.topics[0] === PROPOSAL_QUEUED);
+    if (queued) continue;
+    const state = (await contract.isOperationDone(opId)) ? "executed" : (await contract.isOperationPending(opId)) ? "pending" : "cancelled";
+    const data = parsed.args.data as string;
+    problems.push(
+      `${label} ${timelock}: operation ${opId} (${state}, target ${parsed.args.target as string}, selector ${data.slice(0, 10)}) ` +
+        `was scheduled outside the Governor in tx ${log.transactionHash}`,
+    );
+  }
+  return problems;
 }
 
 /** Returns every problem found. An empty list means the stack is wired and administered as deployVdr leaves it. */
@@ -179,6 +211,7 @@ async function vetVdrGovernance(g: VdrGovernance): Promise<string[]> {
     }
     const timelockContract = await ethers.getContractAt("KanonTimelock", timelock);
     if ((await timelockContract.getMinDelay()) === 0n) problems.push(`vdrTimelock ${timelock}: getMinDelay() is 0`);
+    problems.push(...(await strayOperations(timelock, g.governor, "vdrTimelock")));
   } else {
     problems.push(`vdrTimelock ${timelock}: not the audited ${TIMELOCK_FQN} build`);
   }
@@ -204,6 +237,8 @@ async function vetVdrMembership(address: string, timelock: string): Promise<stri
   const membership = await ethers.getContractAt("KanonMembership", address);
   const owner = getAddress(await membership.owner());
   if (owner !== timelock) problems.push(`vdrMembership ${address}: owner() is ${owner}, expected ${timelock}`);
+  const pendingOwner = getAddress(await membership.pendingOwner());
+  if (pendingOwner !== ZeroAddress) problems.push(`vdrMembership ${address}: pendingOwner() is ${pendingOwner}, expected none`);
   const latest = await ethers.provider.getBlockNumber();
   const members = await membership.getPastTotalSupply(latest - 1);
   if (members < MIN_MEMBERS) problems.push(`vdrMembership ${address}: ${members} members, expected at least ${MIN_MEMBERS}`);

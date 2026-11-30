@@ -40,6 +40,7 @@ describe("v2 KanonMembership", () => {
       "Kanon Membership",
       "KANON",
       await owner.getAddress(),
+      [],
     ])) as unknown as KanonMembership;
     return { membership, owner, a, b, c, d };
   }
@@ -138,6 +139,45 @@ describe("v2 KanonMembership", () => {
     expect(await membership.getVotes(a)).to.equal(1n);
   });
 
+  it("mints the first members in the constructor, so the deployer never has to own it", async () => {
+    const [deployer, owner, a, b, c] = await ethers.getSigners();
+    const members = [a, b, c].map((m) => m.address);
+    const membership = await ethers.deployContract("KanonMembership", ["m", "M", owner.address, members]);
+    expect(await membership.owner()).to.equal(owner.address);
+    for (const [i, m] of members.entries()) {
+      expect(await membership.ownerOf(i + 1)).to.equal(m);
+      expect(await membership.delegates(m)).to.equal(m);
+    }
+    await mine(1);
+    expect(await membership.getPastTotalSupply((await ethers.provider.getBlockNumber()) - 1)).to.equal(3n);
+    await expect(membership.connect(deployer).mint(deployer.address)).to.be.revertedWithCustomError(
+      membership,
+      "OwnableUnauthorizedAccount",
+    );
+    await expect(ethers.deployContract("KanonMembership", ["m", "M", owner.address, [a.address, a.address]]))
+      .to.be.revertedWithCustomError(membership, "AlreadyMember")
+      .withArgs(a.address);
+  });
+
+  it("can't be renounced and moves ownership only when the new owner accepts", async () => {
+    const { membership, owner, a, b } = await loadFixture(membershipFixture);
+    await expect(membership.connect(a).renounceOwnership()).to.be.revertedWithCustomError(
+      membership,
+      "OwnableUnauthorizedAccount",
+    );
+    await expect(membership.connect(owner).renounceOwnership()).to.be.revertedWithCustomError(membership, "RenounceDisabled");
+    await membership.connect(owner).transferOwnership(await a.getAddress());
+    expect(await membership.owner()).to.equal(await owner.getAddress());
+    expect(await membership.pendingOwner()).to.equal(await a.getAddress());
+    await expect(membership.connect(b).acceptOwnership()).to.be.revertedWithCustomError(
+      membership,
+      "OwnableUnauthorizedAccount",
+    );
+    await membership.connect(a).acceptOwnership();
+    expect(await membership.owner()).to.equal(await a.getAddress());
+    expect(await membership.pendingOwner()).to.equal(ethers.ZeroAddress);
+  });
+
   it("refuses a burn that would leave fewer than 3 members", async () => {
     const { membership, a, b, c, d } = await loadFixture(membershipFixture);
     expect(await membership.MIN_MEMBERS()).to.equal(BigInt(MIN_MEMBERS));
@@ -221,6 +261,11 @@ describe("v2 Kanon governance", () => {
 
     expect(await membership.owner()).to.equal(timelockAddr);
     expect(await membership.balanceOf(deployer)).to.equal(0n);
+    const deployerAddr = await deployer.getAddress();
+    const granted = await timelock.queryFilter(timelock.filters.RoleGranted(), 0);
+    expect(granted.map((e) => e.args.account)).to.not.include(deployerAddr);
+    const owners = await membership.queryFilter(membership.filters.OwnershipTransferred(), 0);
+    expect(owners.map((e) => e.args.newOwner)).to.deep.equal([timelockAddr]);
     expect(await governor.timelock()).to.equal(timelockAddr);
     expect(await governor.proposalThreshold()).to.equal(1n);
     expect(await governor.votingDelay()).to.equal(BigInt(VOTING.votingDelay));
@@ -396,7 +441,7 @@ describe("v2 Kanon governance", () => {
     await mine(VOTING.votingPeriod + 1);
     expect(await g.governor.state(id)).to.equal(DEFEATED);
 
-    await g.membership.mint(await signers[4].getAddress());
+    await mintAsTimelock(g, await signers[4].getAddress());
     await mine(1);
     expect(await g.governor.quorum(BigInt(await ethers.provider.getBlockNumber()) - 1n)).to.equal(3n);
   });
@@ -439,6 +484,14 @@ describe("v2 Kanon governance", () => {
     );
   });
 });
+
+async function mintAsTimelock(g: GovernanceDeployment | KanonDeployment, member: string): Promise<void> {
+  const timelock = await g.timelock.getAddress();
+  await ethers.provider.send("hardhat_impersonateAccount", [timelock]);
+  await ethers.provider.send("hardhat_setBalance", [timelock, "0x56BC75E2D63100000"]);
+  await g.membership.connect(await ethers.getSigner(timelock)).mint(member);
+  await ethers.provider.send("hardhat_stopImpersonatingAccount", [timelock]);
+}
 
 describe("v2 governance minimums: 3 members, 2 FOR votes", () => {
   interface MinFixture {
@@ -506,7 +559,7 @@ describe("v2 governance minimums: 3 members, 2 FOR votes", () => {
 
   it("2 FOR and 2 AGAINST fails", async () => {
     const { g, members, outsider } = await loadFixture(threeMembers);
-    await g.membership.mint(await outsider.getAddress());
+    await mintAsTimelock(g, await outsider.getAddress());
     await mine(1);
     expect(await stateAfterVotes(g, [...members, outsider], [FOR, AGAINST, FOR, AGAINST])).to.equal(DEFEATED);
   });
@@ -528,7 +581,7 @@ describe("v2 governance minimums: 3 members, 2 FOR votes", () => {
 
   it("refuses a proposal while the Governor has fewer than 3 members", async () => {
     const [owner, m1, m2] = await ethers.getSigners();
-    const membership = await ethers.deployContract("KanonMembership", ["Two", "TWO", owner.address]);
+    const membership = await ethers.deployContract("KanonMembership", ["Two", "TWO", owner.address, []]);
     const timelock = await ethers.deployContract("KanonTimelock", [60, [], [ethers.ZeroAddress], owner.address]);
     const governor = await ethers.deployContract("KanonGovernor", [
       "Two",
