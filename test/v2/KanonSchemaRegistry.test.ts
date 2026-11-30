@@ -427,6 +427,32 @@ describe("KanonSchemaRegistry", function () {
       }
     });
 
+    it("the owner admin can't lift a grant suspension governance put in place", async function () {
+      const { schemas, roles } = reg;
+      const id = await orgSchema();
+      const owner = schemas.connect(ownerAdmin);
+      const gov = schemas.connect(roles.governance);
+      await owner.setGrant(ownerOrg, id, granteeOrg, Status.APPROVED);
+      await gov.setGrant(ownerOrg, id, granteeOrg, Status.SUSPENDED);
+      await expect(owner.setGrant(ownerOrg, id, granteeOrg, Status.APPROVED))
+        .to.be.revertedWithCustomError(schemas, "InvalidTransition")
+        .withArgs(Status.SUSPENDED, Status.APPROVED);
+      expect(await schemas.grantStatusOf(ownerOrg, id, granteeOrg)).to.equal(Status.SUSPENDED);
+
+      await expect(gov.setGrant(ownerOrg, id, granteeOrg, Status.APPROVED))
+        .to.emit(schemas, "GrantChanged")
+        .withArgs(ownerOrg, id, granteeOrg, Status.SUSPENDED, Status.APPROVED, roles.governance.address);
+      await owner.setGrant(ownerOrg, id, granteeOrg, Status.SUSPENDED);
+      await expect(owner.setGrant(ownerOrg, id, granteeOrg, Status.APPROVED))
+        .to.emit(schemas, "GrantChanged")
+        .withArgs(ownerOrg, id, granteeOrg, Status.SUSPENDED, Status.APPROVED, ownerAdmin.address);
+
+      await gov.setGrant(ownerOrg, id, granteeOrg, Status.SUSPENDED);
+      await expect(owner.setGrant(ownerOrg, id, granteeOrg, Status.REVOKED))
+        .to.emit(schemas, "GrantChanged")
+        .withArgs(ownerOrg, id, granteeOrg, Status.SUSPENDED, Status.REVOKED, ownerAdmin.address);
+    });
+
     it("grantedBy follows the latest change", async function () {
       const { schemas, roles } = reg;
       const id = await orgSchema();

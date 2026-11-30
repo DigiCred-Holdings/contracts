@@ -12,6 +12,7 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
         IKanonOrgRegistry orgs;
         mapping(bytes32 => Schema) schemas;
         mapping(bytes32 => mapping(bytes16 => Grant)) grants;
+        mapping(bytes32 => mapping(bytes16 => bool)) grantSuspendedByGovernance;
     }
 
     // keccak256(abi.encode(uint256(keccak256("kanon.v2.KanonSchemaRegistry")) - 1)) & ~bytes32(uint256(0xff))
@@ -75,7 +76,8 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
     function setGrant(bytes16 ownerOrgId, bytes16 schemaId, bytes16 granteeOrgId, KanonTypes.Status to) external whenNotPaused {
         SchemaStorage storage s = _s();
         Schema storage schema = _existing(s, ownerOrgId, schemaId);
-        if (!hasRole(GOVERNANCE_ROLE, msg.sender)) {
+        bool byGovernance = hasRole(GOVERNANCE_ROLE, msg.sender);
+        if (!byGovernance) {
             if (schema.kind != SchemaKind.ORG_OWNED || !s.orgs.isAdmin(ownerOrgId, msg.sender)) revert NotAuthorized(msg.sender);
             if (s.orgs.statusOf(ownerOrgId) != KanonTypes.Status.APPROVED) revert OrgNotApproved(ownerOrgId);
         }
@@ -85,7 +87,8 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
             revert InvalidGrantStatus(to);
         }
 
-        Grant storage grant = s.grants[KanonTypes.key(ownerOrgId, schemaId)][granteeOrgId];
+        bytes32 k = KanonTypes.key(ownerOrgId, schemaId);
+        Grant storage grant = s.grants[k][granteeOrgId];
         KanonTypes.Status from = grant.status;
         uint64 now_ = uint64(block.timestamp);
         if (from == KanonTypes.Status.NONE) {
@@ -93,8 +96,13 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
             if (schema.status != KanonTypes.Status.APPROVED) revert SchemaNotApproved(ownerOrgId, schemaId);
             grant.grantedAt = now_;
         } else {
+            // an owner admin may never lift a governance SUSPENDED, like setSchemaStatus and setCredDefStatus
+            if (!byGovernance && to == KanonTypes.Status.APPROVED && s.grantSuspendedByGovernance[k][granteeOrgId]) {
+                revert KanonTypes.InvalidTransition(from, to);
+            }
             KanonTypes.requireTransition(from, to);
         }
+        s.grantSuspendedByGovernance[k][granteeOrgId] = byGovernance && to == KanonTypes.Status.SUSPENDED;
         grant.status = to;
         grant.changedAt = now_;
         grant.grantedBy = msg.sender;
