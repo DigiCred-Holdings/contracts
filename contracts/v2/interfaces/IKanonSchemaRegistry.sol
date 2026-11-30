@@ -79,8 +79,8 @@ interface IKanonSchemaRegistry {
     function setSchemaStatus(bytes16 ownerOrgId, bytes16 schemaId, KanonTypes.Status to) external;
 
     /// `to` is APPROVED, SUSPENDED or REVOKED. A missing grant may only be created as APPROVED.
-    /// GOVERNED schema: GOVERNANCE_ROLE. ORG_OWNED schema: GOVERNANCE_ROLE, or the owner org admin while the owner
-    /// org is APPROVED.
+    /// GOVERNED schema: GOVERNANCE_ROLE. ORG_OWNED schema: the owner org admin while the owner org is APPROVED, and
+    /// GOVERNANCE_ROLE to suspend, revoke or lift a suspension it set itself, never to create or re-approve a grant.
     /// REVOKED is final for a grant. A grant only gates registering new cred defs and never affects verification.
     function setGrant(bytes16 ownerOrgId, bytes16 schemaId, bytes16 granteeOrgId, KanonTypes.Status to) external;
 

@@ -324,25 +324,29 @@ describe("KanonSchemaRegistry", function () {
       }
     });
 
-    it("the owner admin or governance grants an ORG_OWNED schema", async function () {
+    it("only the owner admin grants an ORG_OWNED schema, governance can revoke (SCH-011)", async function () {
       const { schemas, roles, others } = reg;
       const id = await orgSchema();
-      await expect(schemas.connect(ownerMember).setGrant(ownerOrg, id, granteeOrg, Status.APPROVED))
-        .to.be.revertedWithCustomError(schemas, "NotAuthorized")
-        .withArgs(ownerMember.address);
-      await expect(schemas.connect(granteeAdmin).setGrant(ownerOrg, id, granteeOrg, Status.APPROVED))
-        .to.be.revertedWithCustomError(schemas, "NotAuthorized");
+      for (const caller of [ownerMember, granteeAdmin, roles.governance]) {
+        await expect(schemas.connect(caller).setGrant(ownerOrg, id, granteeOrg, Status.APPROVED))
+          .to.be.revertedWithCustomError(schemas, "NotAuthorized")
+          .withArgs(caller.address);
+      }
       await expect(schemas.connect(ownerAdmin).setGrant(ownerOrg, id, granteeOrg, Status.APPROVED))
         .to.emit(schemas, "GrantChanged")
         .withArgs(ownerOrg, id, granteeOrg, Status.NONE, Status.APPROVED, ownerAdmin.address);
-      const third = await registerOrg(reg, others[5]);
-      await schemas.connect(roles.governance).setGrant(ownerOrg, id, third, Status.APPROVED);
       await expect(schemas.connect(roles.governance).setGrant(ownerOrg, id, granteeOrg, Status.REVOKED))
         .to.emit(schemas, "GrantChanged")
         .withArgs(ownerOrg, id, granteeOrg, Status.APPROVED, Status.REVOKED, roles.governance.address);
+      const third = await registerOrg(reg, others[5]);
+      await schemas.connect(ownerAdmin).setGrant(ownerOrg, id, third, Status.APPROVED);
+      await schemas.connect(ownerAdmin).setGrant(ownerOrg, id, third, Status.SUSPENDED);
+      await expect(schemas.connect(roles.governance).setGrant(ownerOrg, id, third, Status.APPROVED))
+        .to.be.revertedWithCustomError(schemas, "NotAuthorized")
+        .withArgs(roles.governance.address);
     });
 
-    it("the owner admin can't grant while the owner org is not APPROVED, governance still can", async function () {
+    it("the owner admin can't grant while the owner org is not APPROVED, governance can still suspend and revoke", async function () {
       const { schemas, orgs, roles, others } = reg;
       const id = await orgSchema();
       await schemas.connect(ownerAdmin).setGrant(ownerOrg, id, granteeOrg, Status.APPROVED);
@@ -356,8 +360,11 @@ describe("KanonSchemaRegistry", function () {
           .to.be.revertedWithCustomError(schemas, "OrgNotApproved")
           .withArgs(ownerOrg);
       }
+      await expect(schemas.connect(roles.governance).setGrant(ownerOrg, id, third, Status.APPROVED))
+        .to.be.revertedWithCustomError(schemas, "NotAuthorized")
+        .withArgs(roles.governance.address);
+      await schemas.connect(roles.governance).setGrant(ownerOrg, id, granteeOrg, Status.SUSPENDED);
       await schemas.connect(roles.governance).setGrant(ownerOrg, id, granteeOrg, Status.REVOKED);
-      await schemas.connect(roles.governance).setGrant(ownerOrg, id, third, Status.APPROVED);
     });
 
     it("checks the schema, grantee and target status", async function () {

@@ -87,6 +87,11 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
         bytes32 k = KanonTypes.key(ownerOrgId, schemaId);
         Grant storage grant = s.grants[k][granteeOrgId];
         KanonTypes.Status from = grant.status;
+        // SCH-011: the owner grants its ORG_OWNED schema, governance only suspends, revokes and lifts its own suspension
+        bool suspendedByGovernance = s.grantSuspendedByGovernance[k][granteeOrgId];
+        if (byGovernance && schema.kind == SchemaKind.ORG_OWNED && to == KanonTypes.Status.APPROVED && !suspendedByGovernance) {
+            revert NotAuthorized(msg.sender);
+        }
         uint64 now_ = uint64(block.timestamp);
         if (from == KanonTypes.Status.NONE) {
             if (to != KanonTypes.Status.APPROVED) revert KanonTypes.InvalidTransition(from, to);
@@ -94,7 +99,7 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
             grant.grantedAt = now_;
         } else {
             // an owner admin may never lift a governance SUSPENDED, like setSchemaStatus and setCredDefStatus
-            if (!byGovernance && to == KanonTypes.Status.APPROVED && s.grantSuspendedByGovernance[k][granteeOrgId]) {
+            if (!byGovernance && to == KanonTypes.Status.APPROVED && suspendedByGovernance) {
                 revert KanonTypes.InvalidTransition(from, to);
             }
             KanonTypes.requireTransition(from, to);
