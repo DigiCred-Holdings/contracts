@@ -77,11 +77,7 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
     function setGrant(bytes16 ownerOrgId, bytes16 schemaId, bytes16 granteeOrgId, KanonTypes.Status to) external whenNotPaused {
         SchemaStorage storage s = _s();
         Schema storage schema = _existing(s, ownerOrgId, schemaId);
-        bool byGovernance = hasRole(GOVERNANCE_ROLE, msg.sender);
-        if (!byGovernance) {
-            if (schema.kind != SchemaKind.ORG_OWNED || !s.orgs.isAdmin(ownerOrgId, msg.sender)) revert NotAuthorized(msg.sender);
-            if (s.orgs.statusOf(ownerOrgId) != KanonTypes.Status.APPROVED) revert OrgNotApproved(ownerOrgId);
-        }
+        bool byGovernance = _requireGrantor(s, schema, ownerOrgId);
         if (!s.orgs.exists(granteeOrgId)) revert GranteeNotFound(granteeOrgId);
         if (granteeOrgId == ownerOrgId) revert SelfGrant();
         if (to != KanonTypes.Status.APPROVED && to != KanonTypes.Status.SUSPENDED && to != KanonTypes.Status.REVOKED) {
@@ -165,6 +161,13 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
         schema.createdAt = now_;
         schema.changedAt = now_;
         emit SchemaRegistered(ownerOrgId, schemaId, kind, name, version);
+    }
+
+    function _requireGrantor(SchemaStorage storage s, Schema storage schema, bytes16 ownerOrgId) private view returns (bool byGovernance) {
+        if (hasRole(GOVERNANCE_ROLE, msg.sender)) return true;
+        if (schema.kind != SchemaKind.ORG_OWNED || !s.orgs.isAdmin(ownerOrgId, msg.sender)) revert NotAuthorized(msg.sender);
+        if (s.orgs.statusOf(ownerOrgId) != KanonTypes.Status.APPROVED) revert OrgNotApproved(ownerOrgId);
+        return false;
     }
 
     function _validateAttrs(string[] calldata attrNames) private pure {
