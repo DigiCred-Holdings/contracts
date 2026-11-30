@@ -1,0 +1,115 @@
+import { ethers } from "hardhat";
+import { getAddress, id, ZeroAddress, ZeroHash } from "ethers";
+import { DEPLOY_ALLOWLIST_ADDRESS, hasDeployAllowlist } from "./lib";
+import { vetAllowlist } from "./verify-allowlist";
+import { GOVERNANCE_POLICY, GovernancePolicy, describeGovernance, pagedLogs, roleHolders, runsBuild, vetGovernance, vetProxy } from "./verify-vdr";
+
+// Every VDR's DEFAULT_ADMIN, UPGRADER and CONFIG, the resolver and the deploy allowlist hang off the Kanon timelock,
+// so members check the Kanon root itself after bootstrap, after removing the bootstrap deployer, and before trusting
+// the timelock address verify-vdr takes as input.
+
+const RESOLVER_FQN = "contracts/v2/resolver/KanonResolverRegistry.sol:KanonResolverRegistry";
+const TIMELOCK_FQN = "contracts/governance/KanonTimelock.sol:KanonTimelock";
+const PROPOSER_ROLE = id("PROPOSER_ROLE");
+const UPGRADED = id("Upgraded(address)");
+const CALL_EXECUTED = id("CallExecuted(bytes32,uint256,address,uint256,bytes)");
+
+const RESOLVER_ROLES = {
+  DEFAULT_ADMIN: ZeroHash,
+  REGISTRAR: id("kanon.v2.REGISTRAR_ROLE"),
+  UPGRADER: id("kanon.v2.UPGRADER_ROLE"),
+  PAUSER: id("kanon.v2.PAUSER_ROLE"),
+} as const;
+
+export interface KanonVetParams {
+  resolver: string;
+  kanonTimelock: string;
+  pauser: string;
+  policy?: GovernancePolicy;
+  /** False only on a chain with no genesis allowlist (hardhat). */
+  requireAllowlist?: boolean;
+}
+
+export interface KanonReport {
+  problems: string[];
+  governor: string | null;
+  membership: string | null;
+  allowlistImplementations: string[];
+}
+
+export async function vetKanon(p: KanonVetParams): Promise<KanonReport> {
+  const problems: string[] = [];
+  const timelock = getAddress(p.kanonTimelock);
+  let governor: string | null = null;
+  let membership: string | null = null;
+
+  if (!(await runsBuild(timelock, TIMELOCK_FQN))) {
+    problems.push(`kanonTimelock ${timelock}: not the audited ${TIMELOCK_FQN} build`);
+  } else {
+    const proposers = [...((await roleHolders(timelock)).get(PROPOSER_ROLE) ?? new Set<string>())];
+    if (proposers.length !== 1) {
+      problems.push(`kanonTimelock ${timelock}: PROPOSER held by [${proposers.join(", ")}], expected exactly the Kanon Governor`);
+    } else {
+      governor = proposers[0];
+      membership = getAddress(await (await ethers.getContractAt("KanonGovernor", governor)).token().catch(() => ZeroAddress));
+      problems.push(...(await vetGovernance({ governor, timelock, membership }, "kanon", p.policy ?? GOVERNANCE_POLICY)));
+    }
+  }
+
+  problems.push(...(await vetProxy("resolver", p.resolver, RESOLVER_FQN)));
+  const holders = await roleHolders(p.resolver);
+  const want: Record<keyof typeof RESOLVER_ROLES, string> = {
+    DEFAULT_ADMIN: timelock,
+    REGISTRAR: timelock,
+    UPGRADER: timelock,
+    PAUSER: getAddress(p.pauser),
+  };
+  for (const [role, roleId] of Object.entries(RESOLVER_ROLES) as [keyof typeof RESOLVER_ROLES, string][]) {
+    const got = [...(holders.get(roleId) ?? new Set<string>())];
+    if (got.length !== 1 || got[0] !== want[role]) {
+      problems.push(`resolver ${p.resolver}: ${role} held by [${got.join(", ")}], expected [${want[role]}]`);
+    }
+  }
+
+  const allowlistImplementations: string[] = [];
+  if (await hasDeployAllowlist()) {
+    problems.push(...(await vetAllowlist(timelock)).problems);
+    for (const log of await pagedLogs(DEPLOY_ALLOWLIST_ADDRESS, [UPGRADED])) {
+      const impl = getAddress(ethers.dataSlice(log.topics[1], 12));
+      allowlistImplementations.push(impl);
+      const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
+      const byKanon = receipt?.logs.some((l) => getAddress(l.address) === timelock && l.topics[0] === CALL_EXECUTED);
+      if (!byKanon) problems.push(`allowlist ${DEPLOY_ALLOWLIST_ADDRESS}: upgraded to ${impl} outside a Kanon proposal in tx ${log.transactionHash}`);
+    }
+  } else if (p.requireAllowlist ?? true) {
+    problems.push(`allowlist ${DEPLOY_ALLOWLIST_ADDRESS}: no code, the genesis must predeploy it`);
+  }
+  return { problems, governor, membership, allowlistImplementations };
+}
+
+async function main(): Promise<void> {
+  const params: KanonVetParams = {
+    resolver: process.env.KANON_VET_RESOLVER ?? "",
+    kanonTimelock: process.env.KANON_VET_KANON_TIMELOCK ?? "",
+    pauser: process.env.KANON_VET_PAUSER ?? "",
+  };
+  if (!params.resolver || !params.kanonTimelock || !params.pauser) {
+    throw new Error("set KANON_VET_RESOLVER, KANON_VET_KANON_TIMELOCK and KANON_VET_PAUSER");
+  }
+  const report = await vetKanon(params);
+  if (report.governor !== null && report.membership !== null) {
+    const g = { governor: report.governor, timelock: params.kanonTimelock, membership: report.membership };
+    for (const line of await describeGovernance(g, "kanon")) console.log(line);
+  }
+  for (const impl of report.allowlistImplementations) console.log(`allowlist upgraded to ${impl}`);
+  for (const problem of report.problems) console.log(`FAIL ${problem}`);
+  if (report.problems.length > 0) process.exitCode = 1;
+  else console.log("ok: the Kanon timelock, Governor, membership, resolver and allowlist are the audited builds and only Kanon governance controls them");
+}
+
+if (require.main === module) {
+  main().catch((err: unknown) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
+}

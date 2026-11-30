@@ -2,41 +2,21 @@ import { expect } from "chai";
 import hre, { ethers } from "hardhat";
 import { SnapshotRestorer, loadFixture, setCode, setStorageAt, takeSnapshot } from "@nomicfoundation/hardhat-network-helpers";
 import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
-import { AbiCoder, keccak256, toBeHex, zeroPadValue } from "ethers";
+import { toBeHex, zeroPadValue } from "ethers";
 import { KanonDeployAllowlist } from "../../typechain-types";
 import { deployKanon } from "../../scripts/v2/deploy";
 import { DEPLOY_ALLOWLIST_ADDRESS, proposeAndExecute } from "../../scripts/v2/lib";
 import { buildAllowlistProposal } from "../../scripts/v2/propose-deployers";
 import { vetAllowlist } from "../../scripts/v2/verify-allowlist";
+import { mappingSlot, predeploy } from "./platformHelpers";
 
 const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 const ALLOWLIST_FQN = "contracts/v2/permissioning/KanonDeployAllowlist.sol:KanonDeployAllowlist";
 const PROXY_FQN = "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol:ERC1967Proxy";
 const VOTING = { votingDelay: 1, votingPeriod: 5, timelockDelay: 60 };
-const coder = AbiCoder.defaultAbiCoder();
-
-function mappingSlot(account: string): string {
-  return keccak256(coder.encode(["address", "uint256"], [account, 1]));
-}
 
 async function implementationOf(proxy: string): Promise<string> {
   return ethers.getAddress("0x" + (await ethers.provider.getStorage(proxy, IMPLEMENTATION_SLOT)).slice(26));
-}
-
-/** Writes the same code and storage as the genesis alloc does. */
-async function predeploy(owner: string, deployers: string[]): Promise<{ allowlist: KanonDeployAllowlist; impl: string }> {
-  const impl = await (await ethers.deployContract("KanonDeployAllowlist")).getAddress();
-  await setCode(DEPLOY_ALLOWLIST_ADDRESS, (await hre.artifacts.readArtifact(PROXY_FQN)).deployedBytecode);
-  await setStorageAt(DEPLOY_ALLOWLIST_ADDRESS, IMPLEMENTATION_SLOT, zeroPadValue(impl, 32));
-  await setStorageAt(DEPLOY_ALLOWLIST_ADDRESS, 0, zeroPadValue(owner, 32));
-  const arrayBase = BigInt(keccak256(toBeHex(2, 32)));
-  for (const [i, d] of deployers.entries()) {
-    await setStorageAt(DEPLOY_ALLOWLIST_ADDRESS, mappingSlot(d), toBeHex(1, 32));
-    await setStorageAt(DEPLOY_ALLOWLIST_ADDRESS, arrayBase + BigInt(i), zeroPadValue(d, 32));
-  }
-  await setStorageAt(DEPLOY_ALLOWLIST_ADDRESS, 2, toBeHex(deployers.length, 32));
-  const allowlist = (await ethers.getContractAt("KanonDeployAllowlist", DEPLOY_ALLOWLIST_ADDRESS)) as unknown as KanonDeployAllowlist;
-  return { allowlist, impl };
 }
 
 describe("v2 KanonDeployAllowlist", function () {

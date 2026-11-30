@@ -464,9 +464,12 @@ async function main(): Promise<void> {
   if (!params.info || !params.kanonTimelock || !params.pauser || !params.resolver) {
     throw new Error("set KANON_VET_INFO, KANON_VET_KANON_TIMELOCK, KANON_VET_PAUSER and KANON_VET_RESOLVER");
   }
+  const { vetKanon } = await import("./verify-kanon");
+  const kanonPauser = process.env.KANON_VET_KANON_PAUSER ?? params.pauser;
+  const kanon = await vetKanon({ resolver: params.resolver, kanonTimelock: params.kanonTimelock, pauser: kanonPauser });
   const info = await ethers.getContractAt("KanonVdrInfo", params.info);
   for (const line of await describeGovernance(await info.governance(), "vdr")) console.log(line);
-  const problems = await vetVdr(params);
+  const problems = [...kanon.problems, ...(await vetVdr(params))];
   for (const problem of problems) console.log(`FAIL ${problem}`);
   if (problems.length > 0) process.exitCode = 1;
   else console.log("ok: every contract is the audited build, administered by the Kanon timelock, and no other VDR uses it");
