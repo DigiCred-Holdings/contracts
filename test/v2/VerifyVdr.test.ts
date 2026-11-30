@@ -3,7 +3,7 @@ import { ethers, upgrades } from "hardhat";
 import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
 import { KanonDeployment, VdrDeployment, deployKanon, deployVdr, registerVdrViaKanon } from "../../scripts/v2/deploy";
 import { proposeAndExecute } from "../../scripts/v2/lib";
-import { VetParams, ZERO_ROOT, describeGovernance, membersOf, vetVdr } from "../../scripts/v2/verify-vdr";
+import { VetParams, ZERO_ROOT, describeGovernance, describeVdr, membersOf, vetVdr } from "../../scripts/v2/verify-vdr";
 import { KanonOrgRegistry, KanonRevocationRegistry } from "../../typechain-types";
 import { deployMockOrgSource, deployVdrInfo } from "./platformHelpers";
 import { ALL_CAPS, Status, deployMockVerifier, deployRegistries, uuidV4 } from "./helpers";
@@ -40,7 +40,7 @@ interface Stack {
   vet: () => Promise<string[]>;
 }
 
-async function deployStack(quorumPercent = VOTING.quorumPercent): Promise<Stack> {
+async function deployStack(quorumPercent = VOTING.quorumPercent, graceSeconds?: number): Promise<Stack> {
   const [deployer, m1, m2, outsider, pauser, m3] = await ethers.getSigners();
   const members = [m1, m2, m3];
   const verifier = await ethers.deployContract("KanonNrVerifierV2");
@@ -56,6 +56,7 @@ async function deployStack(quorumPercent = VOTING.quorumPercent): Promise<Stack>
     members: members.map((m) => m.address),
     pauser: pauser.address,
     verifier: await verifier.getAddress(),
+    graceSeconds,
   });
   const params: VetParams = {
     info: await vdr.info.getAddress(),
@@ -100,6 +101,7 @@ describe("v2 verify-vdr", () => {
     const lines = await describeGovernance({ governor: g.governor, timelock: g.timelock, membership: g.membership }, "vdr");
     expect(lines[0]).to.equal(`vdr members: ${s.members.map((m) => m.address).join(", ")}`);
     expect(lines[1]).to.equal("vdr votingDelay 1 blocks, votingPeriod 5 blocks, quorum 51 percent, proposalThreshold 1, timelock delay 60 s");
+    expect(await describeVdr(s.params.info)).to.deep.equal(["vdr revocation graceSeconds 60 s"]);
     const reg = await deployRegistries();
     expect(await reg.revocations.zeroRoot()).to.equal(ZERO_ROOT);
   });
@@ -240,6 +242,14 @@ describe("v2 verify-vdr", () => {
     expect(problems).to.deep.equal([
       `vdrGovernor ${await s.vdr.governor.getAddress()}: quorum is 40 percent, policy allows 50 to 66`,
     ]);
+  });
+
+  it("flags a revocation grace above the policy, which deployVdr takes as a parameter (REV-015, NFR-005)", async () => {
+    const s = await deployStack(VOTING.quorumPercent, 600);
+    const revocations = (await s.vdr.info.registries()).revocationRegistry;
+    expect(await s.vet()).to.deep.equal([`revocationRegistry ${revocations}: graceSeconds() is 600, policy allows at most 60`]);
+    expect(await describeVdr(s.params.info)).to.deep.equal(["vdr revocation graceSeconds 600 s"]);
+    expect(await (await deployStack(VOTING.quorumPercent, 30)).vet()).to.deep.equal([]);
   });
 
   it("flags a second VDR name that points at the contracts of a registered one (SC-010)", async () => {

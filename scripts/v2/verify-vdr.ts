@@ -2,6 +2,7 @@ import hre, { ethers } from "hardhat";
 import { readFileSync } from "fs";
 import { join } from "path";
 import { getAddress, id, Log, TransactionReceipt, ZeroAddress, ZeroHash } from "ethers";
+import { DEFAULT_GRACE_SECONDS } from "./deploy";
 import { chainKind, requireVerifierAllowed } from "./lib";
 
 // Pre-vote check for a registerVdr proposal. registerVdr itself can't tell who controls a stack, because a hostile
@@ -59,6 +60,8 @@ export interface GovernancePolicy {
   maxVotingPeriod: bigint;
   minTimelockDelay: bigint;
   maxTimelockDelay: bigint;
+  /** NFR-005 bounds a revocation at about 95 s on the 60 s default, so a longer grace needs its own Kanon CONFIG vote. */
+  maxGraceSeconds: bigint;
 }
 
 export const GOVERNANCE_POLICY: GovernancePolicy = {
@@ -69,6 +72,7 @@ export const GOVERNANCE_POLICY: GovernancePolicy = {
   maxVotingPeriod: 120_960n,
   minTimelockDelay: 1n,
   maxTimelockDelay: 7n * 86_400n,
+  maxGraceSeconds: BigInt(DEFAULT_GRACE_SECONDS),
 };
 
 export interface VetParams {
@@ -290,9 +294,16 @@ export async function vetVdr(p: VetParams): Promise<VdrReport> {
   }
 
   // the dependency getters only exist on the audited build
-  if (audited) problems.push(...(await vetDependencies(regs)));
+  const policy = p.policy ?? GOVERNANCE_POLICY;
+  if (audited) {
+    problems.push(...(await vetDependencies(regs)));
+    const grace = await (await ethers.getContractAt("KanonRevocationRegistry", regs.revocationRegistry)).graceSeconds();
+    if (grace > policy.maxGraceSeconds) {
+      problems.push(`revocationRegistry ${regs.revocationRegistry}: graceSeconds() is ${grace}, policy allows at most ${policy.maxGraceSeconds}`);
+    }
+  }
   problems.push(...(await vetVerifier(regs.revocationRegistry)));
-  problems.push(...(await vetGovernance(governance, "vdr", p.policy ?? GOVERNANCE_POLICY)));
+  problems.push(...(await vetGovernance(governance, "vdr", policy)));
   const name = await info.vdrName().catch(() => "");
   const g = { governor: governance.governor, timelock: governance.timelock, membership: governance.membership };
   problems.push(...(await vetOverlap(p.resolver, name, p.info, { ...targets, ...g })));
@@ -466,6 +477,13 @@ export async function describeGovernance(g: Governance, prefix: string): Promise
   ];
 }
 
+export async function describeVdr(info: string): Promise<string[]> {
+  const regs = await (await ethers.getContractAt("KanonVdrInfo", info)).registries();
+  const revocations = await ethers.getContractAt("KanonRevocationRegistry", regs.revocationRegistry);
+  const grace = await revocations.graceSeconds().then(String, () => "unreadable");
+  return [`vdr revocation graceSeconds ${grace} s`];
+}
+
 /** SC-010: no address of the proposed stack may already belong to another registered VDR. */
 async function vetOverlap(resolverAddress: string, name: string, info: string, candidate: Record<string, string>): Promise<string[]> {
   const resolver = await ethers.getContractAt("KanonResolverRegistry", resolverAddress);
@@ -516,6 +534,7 @@ async function main(): Promise<void> {
   const kanon = await vetKanon({ resolver: params.resolver, kanonTimelock: params.kanonTimelock, pauser: kanonPauser, requireAllowlist });
   const info = await ethers.getContractAt("KanonVdrInfo", params.info);
   for (const line of await describeGovernance(await info.governance(), "vdr")) console.log(line);
+  for (const line of await describeVdr(params.info)) console.log(line);
   const vdr = await vetVdr(params);
   for (const line of [...kanon.upgrades, ...vdr.upgrades]) console.log(line);
   const problems = [...kanon.problems, ...vdr.problems];
