@@ -25,29 +25,29 @@ Requirement ids (BC, GOV, ORC, ...) refer to the v0.1 doc.
 | `<uuid>` is lowercase RFC 9562 version 4 text. Upper case and other versions are rejected, on chain and in every parser. | final |
 | VDR name: `^[a-z][a-z0-9]{2,15}$`, never reused. Reserved: `org`, `user`, `kanon`, `did`, `schema`, `creddef`, `revreg`. | pending Dave (what the 100k and 10M numbers count) |
 | One shared id grammar with test vectors (`sdk/test/vectors/identifiers.json`), used by the sdk, Credo and ACA-Py. | final |
-| No holder (`user`) DIDs on chain. Only org DIDs. | pending Dave |
+| No holder (`user`) DIDs on chain. Only org DIDs. | final (Dave, v0.1 review, 26-27 Nov 2026) |
 | One DID per org per VDR. The DID uuid is the org id. | final |
 
 ## Contracts
 
 | Decision | Tag |
 |---|---|
-| One set of UUPS proxies per VDR (org, DID, schema, cred def, revocation, info). No factories. | pending Dave (shared vs per VDR) |
+| One set of UUPS proxies per VDR (org, DID, schema, cred def, revocation, info). No factories. | final (Dave, v0.1 review, 26-27 Nov 2026: one contract set per VDR, SC-010) |
 | ERC-7201 namespaced storage, OZ Upgradeable 5.x, `version()` on every contract. The one exception is `KanonDeployAllowlist`, which keeps plain slots 0 to 2 because the Besu plugin reads `allowedDeployers` at slot 1. That slot never moves in an upgrade. | final |
 | No separate oracle contract. Org capabilities (`canRegisterDid`, `canCreateOwnSchemas`, `canIssue`) live on the org registry. The (schema, org) grants live on the schema registry. SC-006 and INF-005 go away. | final |
 | Orgs are registered by VDR governance only. Governance sets the first admin and can replace a lost one. Only the org admin updates the org DID document, so a removed member loses control. | final |
-| DID status is changed only by VDR governance (`setDidStatus`). The org admin has no `deactivateDid`. It keeps `updateDid` for key rotation while the DID is `PENDING` or `APPROVED` and the org is `APPROVED` or `SUSPENDED`, so after a key compromise the replaced admin rotates the keys while the org is still suspended. Clients return a clear "not supported, ask VDR governance" failure for deactivate. | pending Dave |
+| DID status is changed only by VDR governance (`setDidStatus`). The org admin has no `deactivateDid`. It keeps `updateDid` for key rotation while the DID is `PENDING` or `APPROVED` and the org is `APPROVED` or `SUSPENDED`, so after a key compromise the replaced admin rotates the keys while the org is still suspended. Clients return a clear "not supported, ask VDR governance" failure for deactivate. | final (governance-only status: Dave, v0.1 review, 26-27 Nov 2026, DID-level key rotation: Dave, 30 Nov 2026) |
 | A new DID starts `PENDING` and VDR governance approves it with `setDidStatus` (one proposal can batch many DIDs). This is the VDR setting `didApprovalRequired`, default true, changed by `GOVERNANCE_ROLE` with one event. False means a new DID is `APPROVED` at once. | pending Dave |
 | A pending DID with a wrong document or key stays `PENDING` and the org admin fixes it with `updateDid`, then governance approves it. `canTransition` has no `PENDING` to `REVOKED` (requirements section 9.3), so governance can't reject a pending org or DID by mistake and burn its org id (`registerDid` refuses a revoked one for good). There is no withdraw or reject that lets the org register again. | pending Dave (should a rejected or withdrawn pending DID be re-registerable) |
-| Members join by invite. The org admin invites (`addMember`) and the account accepts (`acceptMembership`), and an admin handover is two-step too (`transferAdmin` offers, `acceptAdmin` takes it), so no admin can bind someone else's address. A member can leave (`leaveOrg`). Only a PENDING or APPROVED org can invite, accept, offer or take the admin role. Every org status works for removing members. An admin change or any status other than APPROVED drops every pending invite and admin offer, so a suspended or replaced admin can't plant members for later. Members who already joined stay until the new admin removes them, so the key compromise runbook is: suspend the org, `replaceAdmin`, then the new admin replays `MemberAdded` and `MemberRemoved` events and removes every address it does not know. Suspending the org does not stop its past credentials verifying, so governance also sets every cred def an unknown address registered (`CredDefRegistered` events and their tx senders) to SUSPENDED or REVOKED, and if the CL private key may be exposed, every non-revocable cred def of the org too. Do not pause the org registry while removing a key: `removeMember` and `replaceAdmin` are `whenNotPaused`. | final (SUSPENDED rule and two-step handover added 27 Nov 2026, cred def step added 30 Nov 2026, tell Dave) |
+| Members join by invite. The org admin invites (`addMember`) and the account accepts (`acceptMembership`), and an admin handover is two-step too (`transferAdmin` offers, `acceptAdmin` takes it), so no admin can bind someone else's address. A member can leave (`leaveOrg`). Only a PENDING or APPROVED org can invite, accept, offer or take the admin role. Every org status works for removing members. An admin change or any status other than APPROVED drops every pending invite and admin offer, so a suspended or replaced admin can't plant members for later. Members who already joined stay until the new admin removes them. The key compromise runbook is `docs/v2/OPERATIONS.md` section 4: suspend the org and `replaceAdmin` in one proposal, then triage every transaction of the compromised address in the exposure window, not only those of unknown members, because in CrMS the one agent-held key is the admin, the only signer and sits next to the CL keys. Do not pause the org registry while removing a key: `removeMember` and `replaceAdmin` are `whenNotPaused`. | final (SUSPENDED rule and two-step handover added 27 Nov 2026, cred def step added 30 Nov 2026, tell Dave) |
 | Records are keyed by (owner org id, uuid), so one org can't take another org's id. | final |
 | One org per district. The district is the org and its schools share the district DID. Schools are not on chain. An address belongs to at most one org. | final (Dave, 27 Nov 2026) |
 | States: `PENDING`, `APPROVED`, `SUSPENDED`, `REVOKED`, `ARCHIVED`. Suspended can come back. Revoked is final. Archived is final except that governance can still revoke it, so an admin can't dodge a revocation by archiving first. An org admin may archive its cred def or org-owned schema only from APPROVED, so it can't lift a governance SUSPENDED by archiving. Revoked means distrust past credentials. Archived means no new ones, but past ones stay fine, so `authorization` counts an ARCHIVED layer as authorized. A REVOKED grant is the exception: it only stops new cred defs and never distrusts past credentials. | pending Dave |
 | A SUSPENDED issuer keeps its past credentials valid. A suspended org or org DID can't register cred defs or insert leaves, no org can register a cred def under a suspended owner's schema, but `authorization` counts a SUSPENDED issuer org, issuer DID or schema owner org as authorized, and the org can still revoke. A SUSPENDED cred def or schema still fails `authorized`: that is governance pulling those credentials, not the issuer. Wallets warn holders about a suspended issuer (wallet work, not on chain). | final (Dave, 30 Nov 2026) |
 | Each state is stored once. Effective trust comes from an `authorization` view that returns every layer (VDR, issuer org, issuer org DID, schema, schema owner org, grant, cred def). The grant is reported only and is not part of `authorized`. | final (Dave, 27 Nov 2026) |
 | The issuer org DID is an `authorization` layer. `authorized` needs it `APPROVED`, `SUSPENDED` or `ARCHIVED`, like the issuer org. `registerCredDef` and KNR-2 `insertLeaves` need the issuer DID `APPROVED`. | pending Dave |
-| Two kinds of schema: `GOVERNED` (owned by the VDR governance org, registered by a VDR proposal) and `ORG_OWNED` (registered by an org with `canCreateOwnSchemas`, flagged to verifiers). The governance org owns only GOVERNED schemas, and it can be suspended but never REVOKED or ARCHIVED. Attribute names are printable ASCII. | pending Dave |
-| VDR governance approves which orgs can create cred defs from a governed schema. The owner org's admin grants its own org-owned schemas while the owner org is APPROVED, and governance can always revoke. The owner admin can't lift a grant suspension that governance put in place (it can still revoke that grant). | pending Dave |
+| Two kinds of schema: `GOVERNED` (owned by the VDR governance org, registered by a VDR proposal) and `ORG_OWNED` (registered by an org with `canCreateOwnSchemas`, flagged to verifiers). The governance org owns only GOVERNED schemas, and it can be suspended but never REVOKED or ARCHIVED. Attribute names are printable ASCII. | final for the two kinds (Dave, v0.1 review, 26-27 Nov 2026), pending Dave (the governance org limits, SCH-007) |
+| VDR governance approves which orgs can create cred defs from a governed schema. The owner org's admin grants its own org-owned schemas while the owner org is APPROVED, and governance can always revoke. The owner admin can't lift a grant suspension that governance put in place (it can still revoke that grant). | final (Dave, v0.1 review, 26-27 Nov 2026) |
 | No separate schema to issuer to cred def association record (SCH-003/004, CDF-005). The grant holds the approval date. The explorer builds per schema lists from events. A grant only gates `registerCredDef`. Revoking or suspending it never affects issued credentials. | final (Dave, 27 Nov 2026) |
 | Cred def stores the full AnonCreds `value` on chain plus its keccak hash. `type` is always `CL`. `schemaVersion` and `revocationAddress` are dropped. The issuer comes from the caller's org, never from the submitted JSON. | final (Dave ok'd CDF-002, 27 Nov 2026) |
 | Revocation is KNR-2 (`docs/v2/REVOCATION.md`), one registry per cred def, the cred def points to it, no accumulators or tails files, issuers revoke in any status. | pending Dave (items in REVOCATION.md section 12) |
@@ -79,18 +79,22 @@ Requirement ids (BC, GOV, ORC, ...) refer to the v0.1 doc.
 
 ## Open questions for Dave
 
-1. Who the Kanon and VDR governance members are.
-2. Who approves a district to issue from a state schema.
-3. Governed vs org-owned schemas.
-4. Holder DIDs on chain.
-5. The state list and what each state means for credentials already issued.
-6. What the 100k per country and 10M numbers count.
-7. Explorer and governance transparency sections.
-8. One contract set per VDR, or one shared set keyed by VDR name.
-9. DID status only by governance, new DIDs pending approval, and the DID layer in `authorization`.
-10. Whether a rejected pending DID can be registered again, and whether the org can withdraw its own pending DID.
-11. The KNR-2 items in `REVOCATION.md` section 12.
+Numbered as first asked, so answered ones keep their gaps.
+
+- Q1. Who the Kanon and VDR governance members are.
+- Q5. The state list and what each state means for credentials already issued.
+- Q6. What the 100k per country and 10M numbers count.
+- Q7. Explorer and governance transparency sections.
+- Q9. New DIDs pending approval (the `didApprovalRequired` default) and the DID layer in `authorization`. Status by governance only is answered below.
+- Q10. Whether a rejected pending DID can be registered again, and whether the org can withdraw its own pending DID (DD-023).
+- Q11. The KNR-2 items in `REVOCATION.md` section 12.
+- Q12. The requirements say a pause holds back every passed proposal that writes to the paused contract (GOV-025, UPG-008, section 7.1 step 5). The contracts hold back only VDR registry writes and resolver registrations. Kanon `CONFIG` writes, `grantRole`, `revokeRole` and `upgradeToAndCall` run during a pause, so an emergency fix can land while paused (test `config writes and views are not pause gated`, AT-015). v0.3 should narrow the wording to match.
 
 ## Answered by Dave
 
-- Governance members and thresholds (was open question 1): at least 3 voters and at least 2 FOR votes, for Kanon and every VDR. The bootstrap deployer can be removed, or allowlist ownership moved to another account, when Kanon governance wants that (30 Nov 2026).
+- Governance minimums (part of Q1): at least 3 voters and at least 2 FOR votes, for Kanon and every VDR. The bootstrap deployer can be removed, or allowlist ownership moved to another account, when Kanon governance wants that (30 Nov 2026).
+- Who approves a district to issue from a state schema (was Q2): VDR governance decides who can issue (v0.1 review, 26-27 Nov 2026).
+- Governed vs org-owned schemas (was Q3): two kinds (v0.1 review, 26-27 Nov 2026).
+- Holder DIDs on chain (was Q4): none, org DIDs only (v0.1 review, 26-27 Nov 2026).
+- One contract set per VDR or one shared set (was Q8): one set per VDR, and two names never share one (v0.1 review, 26-27 Nov 2026, SC-010).
+- DID status (part of Q9): only VDR governance changes it, never the controlling account (v0.1 review, 26-27 Nov 2026). The admin keeps DID-level key rotation (30 Nov 2026).
