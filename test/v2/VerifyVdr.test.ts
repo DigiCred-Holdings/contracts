@@ -1,0 +1,326 @@
+import { expect } from "chai";
+import { ethers, upgrades } from "hardhat";
+import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
+import { KanonDeployment, VdrDeployment, deployKanon, deployVdr, registerVdrViaKanon } from "../../scripts/v2/deploy";
+import { proposeAndExecute } from "../../scripts/v2/lib";
+import { VetParams, ZERO_ROOT, describeGovernance, membersOf, vetVdr } from "../../scripts/v2/verify-vdr";
+import { KanonOrgRegistry, KanonRevocationRegistry } from "../../typechain-types";
+import { deployMockOrgSource, deployVdrInfo } from "./platformHelpers";
+import { ALL_CAPS, Status, deployMockVerifier, deployRegistries, uuidV4 } from "./helpers";
+
+const VOTING = { votingDelay: 1, votingPeriod: 5, quorumPercent: 51, timelockDelay: 60 };
+const KANON_TIMING = { votingDelay: 1, votingPeriod: 5, timelockDelay: 60 };
+const GOVERNANCE_ORG_ID = "0x3f2504e04f8941d39a0c0305e82c3301";
+
+interface RegistryAddresses {
+  orgRegistry: string;
+  didRegistry: string;
+  schemaRegistry: string;
+  credDefRegistry: string;
+  revocationRegistry: string;
+}
+
+function plain(r: RegistryAddresses): RegistryAddresses {
+  return {
+    orgRegistry: r.orgRegistry,
+    didRegistry: r.didRegistry,
+    schemaRegistry: r.schemaRegistry,
+    credDefRegistry: r.credDefRegistry,
+    revocationRegistry: r.revocationRegistry,
+  };
+}
+
+interface Stack {
+  kanon: KanonDeployment;
+  vdr: VdrDeployment;
+  members: HardhatEthersSigner[];
+  outsider: HardhatEthersSigner;
+  deployer: HardhatEthersSigner;
+  params: VetParams;
+  vet: () => Promise<string[]>;
+}
+
+async function deployStack(quorumPercent = VOTING.quorumPercent): Promise<Stack> {
+  const [deployer, m1, m2, outsider, pauser, m3] = await ethers.getSigners();
+  const members = [m1, m2, m3];
+  const verifier = await ethers.deployContract("KanonNrVerifierV2");
+  const kanon = await deployKanon({ ...KANON_TIMING, pauser: pauser.address, members: members.map((m) => m.address) });
+  const vdr = await deployVdr({
+    ...VOTING,
+    quorumPercent,
+    kanon,
+    name: "wyedu",
+    governanceOrgId: GOVERNANCE_ORG_ID,
+    governanceOrgName: "Wyoming Education Governance",
+    endpoint: "https://governance.wyedu.example",
+    members: members.map((m) => m.address),
+    pauser: pauser.address,
+    verifier: await verifier.getAddress(),
+  });
+  const params: VetParams = {
+    info: await vdr.info.getAddress(),
+    kanonTimelock: await kanon.timelock.getAddress(),
+    pauser: pauser.address,
+    resolver: await kanon.resolver.getAddress(),
+  };
+  return { kanon, vdr, members, outsider, deployer, params, vet: () => vetVdr(params) };
+}
+
+async function impersonate<T>(address: string, f: (signer: HardhatEthersSigner) => Promise<T>): Promise<T> {
+  await ethers.provider.send("hardhat_impersonateAccount", [address]);
+  await ethers.provider.send("hardhat_setBalance", [address, "0x56BC75E2D63100000"]);
+  try {
+    return await f(await ethers.getSigner(address));
+  } finally {
+    await ethers.provider.send("hardhat_stopImpersonatingAccount", [address]);
+  }
+}
+
+describe("v2 verify-vdr", () => {
+  it("passes a deployVdr stack before and after it is registered, and flags one an outsider controls", async () => {
+    const s = await deployStack();
+    expect(await s.vet()).to.deep.equal([]);
+    await registerVdrViaKanon(s.kanon, s.vdr, "", s.members.slice(0, 2));
+    expect(await s.vet()).to.deep.equal([]);
+
+    const o = s.outsider.address;
+    const rogue = await deployVdrInfo("rogue", { admin: o, upgrader: o, config: o, governance: o, pauser: o }, await (await deployMockOrgSource()).getAddress());
+    const problems = await vetVdr({ ...s.params, info: await rogue.getAddress() });
+    expect(problems.some((x) => /^info .*DEFAULT_ADMIN held by \[0x/.test(x) && x.includes(o))).to.equal(true);
+    expect(problems.some((x) => /^info .*UPGRADER held by/.test(x))).to.equal(true);
+    expect(problems.some((x) => /^revocationRegistry .*not an ERC-1967 proxy/.test(x))).to.equal(true);
+    expect(problems.some((x) => /no verifier/.test(x))).to.equal(true);
+    expect(problems.some((x) => /^vdrGovernor .*not the audited .*KanonGovernor build/.test(x))).to.equal(true);
+  });
+
+  it("prints the members and governance settings, and pins the empty tree root", async () => {
+    const s = await deployStack();
+    const g = await s.vdr.info.governance();
+    expect(await membersOf(g.membership)).to.deep.equal(s.members.map((m) => m.address));
+    const lines = await describeGovernance({ governor: g.governor, timelock: g.timelock, membership: g.membership }, "vdr");
+    expect(lines[0]).to.equal(`vdr members: ${s.members.map((m) => m.address).join(", ")}`);
+    expect(lines[1]).to.equal("vdr votingDelay 1 blocks, votingPeriod 5 blocks, quorum 51 percent, proposalThreshold 1, timelock delay 60 s");
+    const reg = await deployRegistries();
+    expect(await reg.revocations.zeroRoot()).to.equal(ZERO_ROOT);
+  });
+
+  it("flags an implementation swap and every extra entry in the implementation history", async () => {
+    const s = await deployStack();
+    const schemas = await s.vdr.registries.schemaRegistry.getAddress();
+    const original = await upgrades.erc1967.getImplementationAddress(schemas);
+    const other = await ethers.deployContract("KanonOrgRegistry");
+    const asProxy = await ethers.getContractAt("KanonRegistryBase", schemas);
+    await impersonate(s.params.kanonTimelock, (t) => asProxy.connect(t).upgradeToAndCall(other.getAddress(), "0x"));
+    let problems = await s.vet();
+    expect(problems.some((x) => /^schemaRegistry .*is not the audited .*KanonSchemaRegistry build/.test(x))).to.equal(true);
+
+    await impersonate(s.params.kanonTimelock, (t) => asProxy.connect(t).upgradeToAndCall(original, "0x"));
+    problems = await s.vet();
+    expect(problems).to.have.length(1);
+    expect(problems[0]).to.match(/^schemaRegistry .*implementation history \[0x.*, 0x.*, 0x.*\], expected one Upgraded to/);
+  });
+
+  it("flags registries wired to contracts outside the VDR and an accept-all verifier (audit PoC A)", async () => {
+    const s = await deployStack();
+    const regs = await s.vdr.info.registries();
+    const vdrTimelock = await s.vdr.timelock.getAddress();
+    const roles = { admin: s.params.kanonTimelock, upgrader: s.params.kanonTimelock, config: s.params.kanonTimelock, governance: vdrTimelock, pauser: s.params.pauser };
+    const liarOrgs = await deployMockOrgSource();
+    const liar = await upgrades.deployProxy(
+      await ethers.getContractFactory("KanonCredDefRegistry"),
+      [roles, await liarOrgs.getAddress(), regs.schemaRegistry, regs.didRegistry],
+      { kind: "uups" },
+    );
+    const liarAddress = await liar.getAddress();
+    await impersonate(s.params.kanonTimelock, (t) =>
+      s.vdr.info.connect(t).setRegistries({
+        orgRegistry: regs.orgRegistry,
+        didRegistry: regs.didRegistry,
+        schemaRegistry: regs.schemaRegistry,
+        credDefRegistry: liarAddress,
+        revocationRegistry: regs.revocationRegistry,
+      }),
+    );
+    let problems = await s.vet();
+    expect(problems).to.deep.equal([
+      `credDefRegistry ${liarAddress}: dependencies() orgs is ${await liarOrgs.getAddress()}, expected ${regs.orgRegistry}`,
+      `revocationRegistry ${regs.revocationRegistry}: dependencies() credDefs is ${regs.credDefRegistry}, expected ${liarAddress}`,
+    ]);
+
+    const acceptAll = await deployMockVerifier(ethers.id("accept all"), false);
+    const revocations = s.vdr.registries.revocationRegistry as unknown as KanonRevocationRegistry;
+    await impersonate(s.params.kanonTimelock, async (t) => {
+      await revocations.connect(t).setVerifier(2, acceptAll.getAddress());
+      await revocations.connect(t).setActiveCircuit(2);
+    });
+    problems = await s.vet();
+    expect(problems).to.include(
+      `revocationRegistry: verifier ${await acceptAll.getAddress()} for circuit 2 is not the audited contracts/v2/verifiers/KanonNrVerifierV2.sol:KanonNrVerifierV2 build`,
+    );
+  });
+
+  it("flags a registry behind a proxy that forwards to the audited build but keeps a backdoor (audit PoC B)", async () => {
+    const s = await deployStack();
+    const regs = await s.vdr.info.registries();
+    const vdrTimelock = await s.vdr.timelock.getAddress();
+    const roles = { admin: s.params.kanonTimelock, upgrader: s.params.kanonTimelock, config: s.params.kanonTimelock, governance: vdrTimelock, pauser: s.params.pauser };
+    const impl = await upgrades.erc1967.getImplementationAddress(regs.didRegistry);
+    const dids = await ethers.getContractAt("KanonDidRegistry", regs.didRegistry);
+    const init = dids.interface.encodeFunctionData("initialize", [roles, regs.orgRegistry]);
+    const backdoor = await ethers.deployContract("MockBackdoorProxy", [impl, init]);
+    const backdoorAddress = await backdoor.getAddress();
+    expect(await (await ethers.getContractAt("KanonDidRegistry", backdoorAddress)).dependencies()).to.equal(regs.orgRegistry);
+    await impersonate(s.params.kanonTimelock, (t) =>
+      s.vdr.info.connect(t).setRegistries({ ...plain(regs), didRegistry: backdoorAddress }),
+    );
+    const problems = await s.vet();
+    expect(problems).to.include(`didRegistry ${backdoorAddress}: proxy runtime is not the stock OZ ERC1967Proxy`);
+  });
+
+  it("flags a VDR timelock with a canceller, an extra proposer, an executor or another admin", async () => {
+    const s = await deployStack();
+    const timelock = s.vdr.timelock;
+    const o = s.outsider.address;
+    await impersonate(await timelock.getAddress(), async (t) => {
+      const asTimelock = timelock.connect(t);
+      for (const [name, role] of [
+        ["CANCELLER", await timelock.CANCELLER_ROLE()],
+        ["PROPOSER", await timelock.PROPOSER_ROLE()],
+        ["EXECUTOR", await timelock.EXECUTOR_ROLE()],
+        ["DEFAULT_ADMIN", await timelock.DEFAULT_ADMIN_ROLE()],
+      ]) {
+        await asTimelock.grantRole(role, o);
+        const problems = await s.vet();
+        expect(problems).to.have.length(1);
+        expect(problems[0]).to.match(new RegExp(`^vdrTimelock .*${name} held by \\[`));
+        expect(problems[0]).to.include(o);
+        await asTimelock.revokeRole(role, o);
+      }
+    });
+    expect(await s.vet()).to.deep.equal([]);
+  });
+
+  it("flags a timelock call scheduled outside the Governor even after the role is gone (audit PoC C)", async () => {
+    const s = await deployStack();
+    const orgs = s.vdr.registries.orgRegistry as unknown as KanonOrgRegistry;
+    await proposeAndExecute(
+      s.vdr.governor,
+      [await orgs.getAddress()],
+      [0n],
+      [orgs.interface.encodeFunctionData("registerOrg", [uuidV4(), s.members[0].address, "School", ALL_CAPS, Status.APPROVED])],
+      "Register a school",
+      s.members.slice(0, 2),
+    );
+    expect(await s.vet()).to.deep.equal([]);
+
+    const timelock = s.vdr.timelock;
+    const timelockAddress = await timelock.getAddress();
+    const proposer = await timelock.PROPOSER_ROLE();
+    const bomb = timelock.interface.encodeFunctionData("grantRole", [proposer, s.outsider.address]);
+    await impersonate(timelockAddress, (t) => timelock.connect(t).grantRole(proposer, s.outsider.address));
+    await timelock.connect(s.outsider).schedule(timelockAddress, 0n, bomb, ethers.ZeroHash, ethers.ZeroHash, 3600n);
+    await impersonate(timelockAddress, (t) => timelock.connect(t).revokeRole(proposer, s.outsider.address));
+
+    const problems = await s.vet();
+    expect(problems).to.have.length(1);
+    expect(problems[0]).to.match(/^vdrTimelock .*operation 0x[0-9a-f]{64} \(pending, target .*selector 0x2f2ff15d\) was scheduled outside the Governor/);
+  });
+
+  it("flags settings outside the governance policy", async () => {
+    const s = await deployStack(40);
+    const problems = await s.vet();
+    expect(problems).to.deep.equal([
+      `vdrGovernor ${await s.vdr.governor.getAddress()}: quorum is 40 percent, policy allows 50 to 100`,
+    ]);
+  });
+
+  it("flags a second VDR name that points at the contracts of a registered one (SC-010)", async () => {
+    const s = await deployStack();
+    await registerVdrViaKanon(s.kanon, s.vdr, "", s.members.slice(0, 2));
+    const regs = await s.vdr.info.registries();
+    const g = await s.vdr.info.governance();
+    const vdrTimelock = await s.vdr.timelock.getAddress();
+    const roles = { admin: s.params.kanonTimelock, upgrader: s.params.kanonTimelock, config: s.params.kanonTimelock, governance: vdrTimelock, pauser: s.params.pauser };
+    const alias = await upgrades.deployProxy(
+      await ethers.getContractFactory("KanonVdrInfo"),
+      [roles, "nyedu", plain(regs), { governor: g.governor, timelock: g.timelock, membership: g.membership }, "https://gov.example/nyedu"],
+      { kind: "uups" },
+    );
+    const problems = await vetVdr({ ...s.params, info: await alias.getAddress() });
+    expect(problems).to.include(`orgRegistry ${regs.orgRegistry}: already used by VDR wyedu`);
+    expect(problems).to.include(`timelock ${g.timelock}: already used by VDR wyedu`);
+    expect(problems.filter((x) => /already used by VDR wyedu/.test(x))).to.have.length(8);
+  });
+});
+
+describe("v2 verify-vdr foreign governance", () => {
+  it("flags a foreign VDR timelock and a Governor wired to another timelock or membership", async () => {
+    const s = await deployStack();
+    const { deployer } = s;
+    const [, m1, m2, , , m3] = await ethers.getSigners();
+    const governor = await s.vdr.governor.getAddress();
+    const timelock = await s.vdr.timelock.getAddress();
+    const membership = await s.vdr.membership.getAddress();
+    const vetWith = (g: { governor: string; timelock: string; membership: string }): Promise<string[]> =>
+      impersonate(s.params.kanonTimelock, async (t) => {
+        await s.vdr.info.connect(t).setGovernance(g);
+        return s.vet();
+      });
+
+    const hostile = await ethers.deployContract("TimelockController", [60, [], [ethers.ZeroAddress], deployer.address]);
+    const hostileAddress = await hostile.getAddress();
+    await hostile.grantRole(await hostile.PROPOSER_ROLE(), governor);
+    await hostile.renounceRole(await hostile.DEFAULT_ADMIN_ROLE(), deployer.address);
+    let problems = await vetWith({ governor, timelock: hostileAddress, membership });
+    expect(problems.filter((x) => x.startsWith("vdr"))).to.deep.equal([
+      `vdrTimelock ${hostileAddress}: not the audited contracts/governance/KanonTimelock.sol:KanonTimelock build`,
+      `vdrMembership ${membership}: owner() is ${timelock}, expected ${hostileAddress}`,
+      `vdrGovernor ${governor}: timelock() is ${timelock}, expected ${hostileAddress}`,
+    ]);
+
+    const instant = await ethers.deployContract("KanonTimelock", [0, [], [ethers.ZeroAddress], ethers.ZeroAddress]);
+    problems = await vetWith({ governor, timelock: await instant.getAddress(), membership });
+    expect(problems.some((x) => /^vdrTimelock .*getMinDelay\(\) is 0, policy allows 1 to 604800/.test(x))).to.equal(true);
+
+    const otherTimelock = await ethers.deployContract("KanonTimelock", [60, [], [ethers.ZeroAddress], ethers.ZeroAddress]);
+    const wrongTimelock = await ethers.deployContract("KanonGovernor", ["g", membership, await otherTimelock.getAddress(), 1, 5, 51]);
+    const wrongTimelockAddress = await wrongTimelock.getAddress();
+    problems = await vetWith({ governor: wrongTimelockAddress, timelock, membership });
+    expect(problems).to.include(`vdrGovernor ${wrongTimelockAddress}: timelock() is ${await otherTimelock.getAddress()}, expected ${timelock}`);
+
+    const otherMembership = await ethers.deployContract("KanonMembership", ["m", "M", deployer.address, []]);
+    const wrongToken = await ethers.deployContract("KanonGovernor", ["g", await otherMembership.getAddress(), timelock, 1, 5, 51]);
+    const wrongTokenAddress = await wrongToken.getAddress();
+    problems = await vetWith({ governor: wrongTokenAddress, timelock, membership });
+    expect(problems).to.include(`vdrGovernor ${wrongTokenAddress}: token() is ${await otherMembership.getAddress()}, expected ${membership}`);
+
+    const votes = await ethers.deployContract("MockVotes");
+    const votesAddress = await votes.getAddress();
+    for (const [i, m] of [m1, m2, m3].entries()) await votes.mint(m.address, i + 1);
+    const onVotes = await ethers.deployContract("KanonGovernor", ["g", votesAddress, timelock, 1, 5, 51]);
+    problems = await vetWith({ governor: await onVotes.getAddress(), timelock, membership: votesAddress });
+    expect(problems.filter((x) => x.startsWith("vdrMembership"))).to.deep.equal([
+      `vdrMembership ${votesAddress}: not the audited contracts/v2/governance/KanonMembership.sol:KanonMembership build`,
+    ]);
+
+    const eoaOwned = await ethers.deployContract("KanonMembership", ["m", "M", deployer.address, [m1.address, m2.address]]);
+    const eoaOwnedAddress = await eoaOwned.getAddress();
+    const onEoaOwned = await ethers.deployContract("KanonGovernor", ["g", eoaOwnedAddress, timelock, 1, 5, 51]);
+    problems = await vetWith({ governor: await onEoaOwned.getAddress(), timelock, membership: eoaOwnedAddress });
+    expect(problems.filter((x) => x.startsWith("vdrMembership"))).to.deep.equal([
+      `vdrMembership ${eoaOwnedAddress}: owner() is ${deployer.address}, expected ${timelock}`,
+      `vdrMembership ${eoaOwnedAddress}: 2 members, expected at least 3`,
+    ]);
+
+    const pending = await ethers.deployContract("KanonMembership", ["m", "M", timelock, [m1.address, m2.address, m3.address]]);
+    const pendingAddress = await pending.getAddress();
+    await impersonate(timelock, (t) => pending.connect(t).transferOwnership(deployer.address));
+    const onPending = await ethers.deployContract("KanonGovernor", ["g", pendingAddress, timelock, 1, 5, 51]);
+    problems = await vetWith({ governor: await onPending.getAddress(), timelock, membership: pendingAddress });
+    expect(problems.filter((x) => x.startsWith("vdrMembership"))).to.deep.equal([
+      `vdrMembership ${pendingAddress}: pendingOwner() is ${deployer.address}, expected none`,
+    ]);
+
+    expect(await vetWith({ governor, timelock, membership })).to.deep.equal([]);
+  });
+});

@@ -1,5 +1,7 @@
 import hre, { ethers } from "hardhat";
-import { getAddress, id, ZeroAddress, ZeroHash } from "ethers";
+import { readFileSync } from "fs";
+import { join } from "path";
+import { getAddress, id, Log, ZeroAddress, ZeroHash } from "ethers";
 import { requireVerifierAllowed } from "./lib";
 
 // Pre-vote check for a registerVdr proposal. registerVdr itself can't tell who controls a stack, because a hostile
@@ -7,6 +9,11 @@ import { requireVerifierAllowed } from "./lib";
 
 const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 const LOG_PAGE = 5000;
+const UPGRADED = id("Upgraded(address)");
+
+// the proxy hardhat-upgrades deploys, so deployProxy output matches it byte for byte
+const STOCK_PROXY_ARTIFACT =
+  "@openzeppelin/upgrades-core/artifacts/@openzeppelin/contracts-v5/proxy/ERC1967/ERC1967Proxy.sol/ERC1967Proxy.json";
 
 const ROLE_NAMES = ["DEFAULT_ADMIN", "UPGRADER", "CONFIG", "GOVERNANCE", "PAUSER"] as const;
 type RoleName = (typeof ROLE_NAMES)[number];
@@ -29,8 +36,10 @@ const CONTRACTS = {
 
 const GOVERNOR_FQN = "contracts/v2/governance/KanonGovernor.sol:KanonGovernor";
 const MEMBERSHIP_FQN = "contracts/v2/governance/KanonMembership.sol:KanonMembership";
-const MIN_MEMBERS = 3n;
 const TIMELOCK_FQN = "contracts/governance/KanonTimelock.sol:KanonTimelock";
+const HASHER_FQN = "poseidon-solidity/PoseidonT4.sol:PoseidonT4";
+const VERIFIER_FQN = "contracts/v2/verifiers/KanonNrVerifierV2.sol:KanonNrVerifierV2";
+const MIN_MEMBERS = 3n;
 const TIMELOCK_ROLES = {
   DEFAULT_ADMIN: ZeroHash,
   PROPOSER: id("PROPOSER_ROLE"),
@@ -38,10 +47,40 @@ const TIMELOCK_ROLES = {
   CANCELLER: id("CANCELLER_ROLE"),
 } as const;
 
+/** Root of the empty depth 24 KNR-2 tree (REVOCATION.md section 2.3). Any other value means a different hasher. */
+export const ZERO_ROOT = 4246502362692190979724870399051092888131299617337206362676313193849720805667n;
+
+/** Governance settings Kanon members accept for a VDR or for Kanon itself. Delays are blocks, the timelock is seconds. */
+export interface GovernancePolicy {
+  minQuorumPercent: bigint;
+  maxVotingDelay: bigint;
+  minVotingPeriod: bigint;
+  maxVotingPeriod: bigint;
+  minTimelockDelay: bigint;
+  maxTimelockDelay: bigint;
+}
+
+export const GOVERNANCE_POLICY: GovernancePolicy = {
+  minQuorumPercent: 50n,
+  maxVotingDelay: 120_960n,
+  minVotingPeriod: 1n,
+  maxVotingPeriod: 120_960n,
+  minTimelockDelay: 1n,
+  maxTimelockDelay: 7n * 86_400n,
+};
+
 export interface VetParams {
   info: string;
   kanonTimelock: string;
   pauser: string;
+  resolver: string;
+  policy?: GovernancePolicy;
+}
+
+export interface Governance {
+  governor: string;
+  timelock: string;
+  membership: string;
 }
 
 export async function expectedRuntime(fqn: string): Promise<{ code: string; immutables: { start: number; length: number }[] }> {
@@ -59,8 +98,27 @@ export function mask(code: string, refs: { start: number; length: number }[]): s
   return ethers.hexlify(bytes);
 }
 
-export async function pagedLogs(address: string, topics: (string | string[] | null)[]): Promise<ethers.Log[]> {
-  const out: ethers.Log[] = [];
+export async function runsBuild(address: string, fqn: string): Promise<boolean> {
+  const expected = await expectedRuntime(fqn);
+  const onChain = await ethers.provider.getCode(address);
+  return onChain !== "0x" && mask(onChain, expected.immutables) === mask(expected.code, expected.immutables);
+}
+
+// A deployed library starts with PUSH20 <its own address> as a call guard, which the build leaves as zeros.
+async function runsLibraryBuild(address: string, fqn: string): Promise<boolean> {
+  const expected = await expectedRuntime(fqn);
+  const onChain = await ethers.provider.getCode(address);
+  const guard = [{ start: 1, length: 20 }];
+  return onChain !== "0x" && mask(onChain, guard) === mask(expected.code, guard);
+}
+
+function stockProxyRuntime(): string {
+  const artifact = JSON.parse(readFileSync(require.resolve(STOCK_PROXY_ARTIFACT), "utf8")) as { deployedBytecode: string };
+  return artifact.deployedBytecode.toLowerCase();
+}
+
+export async function pagedLogs(address: string, topics: (string | string[] | null)[]): Promise<Log[]> {
+  const out: Log[] = [];
   const latest = await ethers.provider.getBlockNumber();
   for (let from = 0; from <= latest; from += LOG_PAGE) {
     out.push(...(await ethers.provider.getLogs({ address, fromBlock: from, toBlock: Math.min(from + LOG_PAGE - 1, latest), topics })));
@@ -84,6 +142,38 @@ export async function roleHolders(target: string): Promise<Map<string, Set<strin
     holders.set(role, set);
   }
   return holders;
+}
+
+/**
+ * The proxy must be the stock OZ ERC1967Proxy, run the audited implementation, and have one Upgraded event, from the
+ * tx that created it. A custom proxy can forward to the audited build and still keep its own storage write path, and
+ * a first implementation can write any storage before it hands over. So a VDR that Kanon upgraded later fails the
+ * history check, and members confirm each extra implementation against its Kanon proposal.
+ */
+export async function implementationOf(proxy: string): Promise<string | null> {
+  const slot = await ethers.provider.getStorage(proxy, IMPLEMENTATION_SLOT);
+  return BigInt(slot) === 0n ? null : getAddress("0x" + slot.slice(26));
+}
+
+export async function vetProxy(label: string, address: string, fqn: string): Promise<string[]> {
+  const code = await ethers.provider.getCode(address);
+  if (code === "0x") return [`${label} ${address}: no code, not an ERC-1967 proxy`];
+  const problems: string[] = [];
+  if (code.toLowerCase() !== stockProxyRuntime()) problems.push(`${label} ${address}: proxy runtime is not the stock OZ ERC1967Proxy`);
+  const impl = await implementationOf(address);
+  if (impl === null) return [...problems, `${label} ${address}: not an ERC-1967 proxy`];
+  if (!(await runsBuild(impl, fqn))) problems.push(`${label} ${address}: implementation ${impl} is not the audited ${fqn} build`);
+
+  const upgrades = await pagedLogs(address, [UPGRADED]);
+  const named = upgrades.map((l) => getAddress(ethers.dataSlice(l.topics[1], 12)));
+  const created = upgrades.length === 1 ? await ethers.provider.getTransactionReceipt(upgrades[0].transactionHash) : null;
+  const fromConstructor = created !== null && created.contractAddress !== null && getAddress(created.contractAddress) === getAddress(address);
+  if (named.length !== 1 || named[0] !== impl || !fromConstructor) {
+    problems.push(
+      `${label} ${address}: implementation history [${named.join(", ")}], expected one Upgraded to ${impl} from the proxy constructor`,
+    );
+  }
+  return problems;
 }
 
 const TIMELOCK_EVENTS = new ethers.Interface([
@@ -122,12 +212,12 @@ export async function vetVdr(p: VetParams): Promise<string[]> {
   const problems: string[] = [];
   const info = await ethers.getContractAt("KanonVdrInfo", p.info);
   const regs = await info.registries();
-  const vdrTimelock = (await info.governance()).timelock;
+  const governance = await info.governance();
   const want: Record<RoleName, string> = {
     DEFAULT_ADMIN: getAddress(p.kanonTimelock),
     UPGRADER: getAddress(p.kanonTimelock),
     CONFIG: getAddress(p.kanonTimelock),
-    GOVERNANCE: getAddress(vdrTimelock),
+    GOVERNANCE: getAddress(governance.timelock),
     PAUSER: getAddress(p.pauser),
   };
   const targets: Record<keyof typeof CONTRACTS, string> = {
@@ -139,19 +229,13 @@ export async function vetVdr(p: VetParams): Promise<string[]> {
     revocationRegistry: regs.revocationRegistry,
   };
 
+  let audited = true;
   for (const [label, fqn] of Object.entries(CONTRACTS) as [keyof typeof CONTRACTS, string][]) {
     const address = targets[label];
-    const slot = await ethers.provider.getStorage(address, IMPLEMENTATION_SLOT);
-    const impl = getAddress("0x" + slot.slice(26));
-    if (BigInt(slot) === 0n) {
-      problems.push(`${label} ${address}: not an ERC-1967 proxy`);
-      continue;
-    }
-    const expected = await expectedRuntime(fqn);
-    const onChain = await ethers.provider.getCode(impl);
-    if (mask(onChain, expected.immutables) !== mask(expected.code, expected.immutables)) {
-      problems.push(`${label} ${address}: implementation ${impl} is not the audited ${fqn} build`);
-    }
+    problems.push(...(await vetProxy(label, address, fqn)));
+    const impl = await implementationOf(address);
+    if (impl === null || !(await runsBuild(impl, fqn))) audited = false;
+    if ((await ethers.provider.getCode(address)) === "0x") continue;
     const holders = await roleHolders(address);
     for (const role of ROLE_NAMES) {
       const got = [...(holders.get(ROLE_IDS[role]) ?? new Set<string>())];
@@ -161,38 +245,82 @@ export async function vetVdr(p: VetParams): Promise<string[]> {
     }
   }
 
-  problems.push(...(await vetVdrGovernance(await info.governance())));
+  // the dependency getters only exist on the audited build
+  if (audited) problems.push(...(await vetDependencies(regs)));
+  problems.push(...(await vetVerifier(regs.revocationRegistry)));
+  problems.push(...(await vetGovernance(governance, "vdr", p.policy ?? GOVERNANCE_POLICY)));
+  const name = await info.vdrName().catch(() => "");
+  const g = { governor: governance.governor, timelock: governance.timelock, membership: governance.membership };
+  problems.push(...(await vetOverlap(p.resolver, name, p.info, { ...targets, ...g })));
+  return problems;
+}
 
+interface Registries {
+  orgRegistry: string;
+  didRegistry: string;
+  schemaRegistry: string;
+  credDefRegistry: string;
+  revocationRegistry: string;
+}
+
+/** The org, DID and cred def pointers each registry stores at initialize decide who it trusts, and nothing else shows them. */
+async function vetDependencies(regs: Registries): Promise<string[]> {
+  const problems: string[] = [];
+  const expect = (label: string, field: string, got: string, want: string): void => {
+    if (getAddress(got) !== getAddress(want)) problems.push(`${label}: dependencies() ${field} is ${got}, expected ${want}`);
+  };
+  const dids = await ethers.getContractAt("KanonDidRegistry", regs.didRegistry);
+  const schemas = await ethers.getContractAt("KanonSchemaRegistry", regs.schemaRegistry);
+  const credDefs = await ethers.getContractAt("KanonCredDefRegistry", regs.credDefRegistry);
   const revocations = await ethers.getContractAt("KanonRevocationRegistry", regs.revocationRegistry);
-  const { chainId } = await ethers.provider.getNetwork();
+  expect(`didRegistry ${regs.didRegistry}`, "orgs", await dids.dependencies(), regs.orgRegistry);
+  expect(`schemaRegistry ${regs.schemaRegistry}`, "orgs", await schemas.dependencies(), regs.orgRegistry);
+  const cd = await credDefs.dependencies();
+  expect(`credDefRegistry ${regs.credDefRegistry}`, "orgs", cd.orgs, regs.orgRegistry);
+  expect(`credDefRegistry ${regs.credDefRegistry}`, "schemas", cd.schemas, regs.schemaRegistry);
+  expect(`credDefRegistry ${regs.credDefRegistry}`, "dids", cd.dids, regs.didRegistry);
+  const rv = await revocations.dependencies();
+  expect(`revocationRegistry ${regs.revocationRegistry}`, "orgs", rv.orgs, regs.orgRegistry);
+  expect(`revocationRegistry ${regs.revocationRegistry}`, "dids", rv.dids, regs.didRegistry);
+  expect(`revocationRegistry ${regs.revocationRegistry}`, "credDefs", rv.credDefs, regs.credDefRegistry);
+  if (!(await runsLibraryBuild(rv.hasher, HASHER_FQN))) {
+    problems.push(`revocationRegistry ${regs.revocationRegistry}: hasher ${rv.hasher} is not the audited ${HASHER_FQN} build`);
+  }
+  const zeroRoot = await revocations.zeroRoot();
+  if (zeroRoot !== ZERO_ROOT) problems.push(`revocationRegistry ${regs.revocationRegistry}: zeroRoot() is ${zeroRoot}, expected ${ZERO_ROOT}`);
+  return problems;
+}
+
+function trackedVkeyHash(): string {
+  const manifest = JSON.parse(readFileSync(join(__dirname, "..", "..", "circom", "v2", "manifest.json"), "utf8")) as { vkeyHash: string };
+  return manifest.vkeyHash.toLowerCase();
+}
+
+/** IS_DEV is self-reported, so the verifier must also be the audited build of the tracked verification key. */
+async function vetVerifier(revocationRegistry: string): Promise<string[]> {
+  const revocations = await ethers.getContractAt("KanonRevocationRegistry", revocationRegistry);
   const circuit = await revocations.activeCircuit().catch(() => 0n);
-  const verifierAddress = await revocations.verifierOf(circuit).catch(() => ethers.ZeroAddress);
-  if (verifierAddress === ethers.ZeroAddress) {
-    problems.push(`revocationRegistry: no verifier for the active circuit ${circuit}`);
-  } else {
-    const verifier = await ethers.getContractAt("IKanonNrVerifier", verifierAddress);
-    try {
-      requireVerifierAllowed(await verifier.IS_DEV(), chainId);
-    } catch (err) {
-      problems.push(`revocationRegistry: ${(err as Error).message}`);
-    }
+  const verifierAddress = await revocations.verifierOf(circuit).catch(() => ZeroAddress);
+  if (verifierAddress === ZeroAddress) return [`revocationRegistry: no verifier for the active circuit ${circuit}`];
+  if (!(await runsBuild(verifierAddress, VERIFIER_FQN))) {
+    return [`revocationRegistry: verifier ${verifierAddress} for circuit ${circuit} is not the audited ${VERIFIER_FQN} build`];
+  }
+  const verifier = await ethers.getContractAt("IKanonNrVerifier", verifierAddress);
+  const problems: string[] = [];
+  const vkeyHash = (await verifier.VKEY_HASH()).toLowerCase();
+  if (vkeyHash !== trackedVkeyHash()) {
+    problems.push(`revocationRegistry: verifier VKEY_HASH ${vkeyHash} is not the circom/v2/manifest.json ${trackedVkeyHash()}`);
+  }
+  try {
+    requireVerifierAllowed(await verifier.IS_DEV(), (await ethers.provider.getNetwork()).chainId);
+  } catch (err) {
+    problems.push(`revocationRegistry: ${(err as Error).message}`);
   }
   return problems;
 }
 
-interface VdrGovernance {
-  governor: string;
-  timelock: string;
-  membership: string;
-}
-
-async function runsBuild(address: string, fqn: string): Promise<boolean> {
-  const expected = await expectedRuntime(fqn);
-  const onChain = await ethers.provider.getCode(address);
-  return onChain !== "0x" && mask(onChain, expected.immutables) === mask(expected.code, expected.immutables);
-}
-
-async function vetVdrGovernance(g: VdrGovernance): Promise<string[]> {
+/** Vets a Governor, timelock and membership triple. `prefix` is "vdr" or "kanon" and starts every message. */
+export async function vetGovernance(g: Governance, prefix: string, policy: GovernancePolicy): Promise<string[]> {
   const problems: string[] = [];
   const timelock = getAddress(g.timelock);
   const want: Record<keyof typeof TIMELOCK_ROLES, string[]> = {
@@ -206,42 +334,123 @@ async function vetVdrGovernance(g: VdrGovernance): Promise<string[]> {
     for (const [role, roleId] of Object.entries(TIMELOCK_ROLES) as [keyof typeof TIMELOCK_ROLES, string][]) {
       const got = [...(holders.get(roleId) ?? new Set<string>())].sort();
       if (got.join() !== want[role].join()) {
-        problems.push(`vdrTimelock ${timelock}: ${role} held by [${got.join(", ")}], expected [${want[role].join(", ")}]`);
+        problems.push(`${prefix}Timelock ${timelock}: ${role} held by [${got.join(", ")}], expected [${want[role].join(", ")}]`);
       }
     }
-    const timelockContract = await ethers.getContractAt("KanonTimelock", timelock);
-    if ((await timelockContract.getMinDelay()) === 0n) problems.push(`vdrTimelock ${timelock}: getMinDelay() is 0`);
-    problems.push(...(await strayOperations(timelock, g.governor, "vdrTimelock")));
+    const minDelay = await (await ethers.getContractAt("KanonTimelock", timelock)).getMinDelay();
+    if (minDelay < policy.minTimelockDelay || minDelay > policy.maxTimelockDelay) {
+      problems.push(
+        `${prefix}Timelock ${timelock}: getMinDelay() is ${minDelay}, policy allows ${policy.minTimelockDelay} to ${policy.maxTimelockDelay}`,
+      );
+    }
+    problems.push(...(await strayOperations(timelock, g.governor, `${prefix}Timelock`)));
   } else {
-    problems.push(`vdrTimelock ${timelock}: not the audited ${TIMELOCK_FQN} build`);
+    problems.push(`${prefix}Timelock ${timelock}: not the audited ${TIMELOCK_FQN} build`);
   }
 
-  problems.push(...(await vetVdrMembership(g.membership, timelock)));
+  problems.push(...(await vetMembership(g.membership, timelock, prefix)));
 
   if (!(await runsBuild(g.governor, GOVERNOR_FQN))) {
-    problems.push(`vdrGovernor ${g.governor}: not the audited ${GOVERNOR_FQN} build`);
+    problems.push(`${prefix}Governor ${g.governor}: not the audited ${GOVERNOR_FQN} build`);
     return problems;
   }
   const governor = await ethers.getContractAt("KanonGovernor", g.governor);
   const [govTimelock, govToken] = await Promise.all([governor.timelock(), governor.token()]);
-  if (getAddress(govTimelock) !== timelock) problems.push(`vdrGovernor ${g.governor}: timelock() is ${govTimelock}, expected ${timelock}`);
+  if (getAddress(govTimelock) !== timelock) problems.push(`${prefix}Governor ${g.governor}: timelock() is ${govTimelock}, expected ${timelock}`);
   if (getAddress(govToken) !== getAddress(g.membership)) {
-    problems.push(`vdrGovernor ${g.governor}: token() is ${govToken}, expected ${g.membership}`);
+    problems.push(`${prefix}Governor ${g.governor}: token() is ${govToken}, expected ${g.membership}`);
+  }
+  const [delay, period, quorum, threshold] = await Promise.all([
+    governor.votingDelay(),
+    governor.votingPeriod(),
+    governor["quorumNumerator()"](),
+    governor.proposalThreshold(),
+  ]);
+  if (threshold !== 1n) problems.push(`${prefix}Governor ${g.governor}: proposalThreshold() is ${threshold}, expected 1`);
+  if (quorum < policy.minQuorumPercent || quorum > 100n) {
+    problems.push(`${prefix}Governor ${g.governor}: quorum is ${quorum} percent, policy allows ${policy.minQuorumPercent} to 100`);
+  }
+  if (delay > policy.maxVotingDelay) {
+    problems.push(`${prefix}Governor ${g.governor}: votingDelay() is ${delay} blocks, policy allows at most ${policy.maxVotingDelay}`);
+  }
+  if (period < policy.minVotingPeriod || period > policy.maxVotingPeriod) {
+    problems.push(
+      `${prefix}Governor ${g.governor}: votingPeriod() is ${period} blocks, policy allows ${policy.minVotingPeriod} to ${policy.maxVotingPeriod}`,
+    );
   }
   return problems;
 }
 
-async function vetVdrMembership(address: string, timelock: string): Promise<string[]> {
-  if (!(await runsBuild(address, MEMBERSHIP_FQN))) return [`vdrMembership ${address}: not the audited ${MEMBERSHIP_FQN} build`];
+async function vetMembership(address: string, timelock: string, prefix: string): Promise<string[]> {
+  if (!(await runsBuild(address, MEMBERSHIP_FQN))) return [`${prefix}Membership ${address}: not the audited ${MEMBERSHIP_FQN} build`];
   const problems: string[] = [];
   const membership = await ethers.getContractAt("KanonMembership", address);
   const owner = getAddress(await membership.owner());
-  if (owner !== timelock) problems.push(`vdrMembership ${address}: owner() is ${owner}, expected ${timelock}`);
+  if (owner !== timelock) problems.push(`${prefix}Membership ${address}: owner() is ${owner}, expected ${timelock}`);
   const pendingOwner = getAddress(await membership.pendingOwner());
-  if (pendingOwner !== ZeroAddress) problems.push(`vdrMembership ${address}: pendingOwner() is ${pendingOwner}, expected none`);
+  if (pendingOwner !== ZeroAddress) problems.push(`${prefix}Membership ${address}: pendingOwner() is ${pendingOwner}, expected none`);
   const latest = await ethers.provider.getBlockNumber();
   const members = await membership.getPastTotalSupply(latest - 1);
-  if (members < MIN_MEMBERS) problems.push(`vdrMembership ${address}: ${members} members, expected at least ${MIN_MEMBERS}`);
+  if (members < MIN_MEMBERS) problems.push(`${prefix}Membership ${address}: ${members} members, expected at least ${MIN_MEMBERS}`);
+  return problems;
+}
+
+/** Current members, rebuilt from Transfer events, for members to compare with the list they expect. */
+export async function membersOf(membership: string): Promise<string[]> {
+  const transfer = id("Transfer(address,address,uint256)");
+  const holders = new Map<bigint, string>();
+  for (const log of await pagedLogs(membership, [transfer])) {
+    const to = getAddress(ethers.dataSlice(log.topics[2], 12));
+    const tokenId = BigInt(log.topics[3]);
+    if (to === ZeroAddress) holders.delete(tokenId);
+    else holders.set(tokenId, to);
+  }
+  return [...holders.values()];
+}
+
+export async function describeGovernance(g: Governance, prefix: string): Promise<string[]> {
+  const governor = await ethers.getContractAt("KanonGovernor", g.governor);
+  const timelock = await ethers.getContractAt("KanonTimelock", g.timelock);
+  const read = async <T>(f: () => Promise<T>): Promise<string> => f().then(String, () => "unreadable");
+  return [
+    `${prefix} members: ${(await membersOf(g.membership)).join(", ")}`,
+    `${prefix} votingDelay ${await read(() => governor.votingDelay())} blocks, votingPeriod ${await read(() => governor.votingPeriod())} blocks, ` +
+      `quorum ${await read(() => governor["quorumNumerator()"]())} percent, proposalThreshold ${await read(() => governor.proposalThreshold())}, ` +
+      `timelock delay ${await read(() => timelock.getMinDelay())} s`,
+  ];
+}
+
+/** SC-010: no address of the proposed stack may already belong to another registered VDR. */
+async function vetOverlap(resolverAddress: string, name: string, info: string, candidate: Record<string, string>): Promise<string[]> {
+  const resolver = await ethers.getContractAt("KanonResolverRegistry", resolverAddress);
+  const used = new Map<string, string>();
+  const count = await resolver.vdrCount();
+  for (let i = 0n; i < count; i++) {
+    const other = await resolver.nameAt(i);
+    const otherInfo = getAddress(await resolver.infoOf(other));
+    if (other === name && otherInfo === getAddress(info)) continue;
+    used.set(otherInfo, other);
+    try {
+      const o = await ethers.getContractAt("KanonVdrInfo", otherInfo);
+      const [r, g] = await Promise.all([o.registries(), o.governance()]);
+      for (const a of [r.orgRegistry, r.didRegistry, r.schemaRegistry, r.credDefRegistry, r.revocationRegistry, g.governor, g.timelock, g.membership]) {
+        used.set(getAddress(a), other);
+      }
+    } catch {
+      continue;
+    }
+  }
+  const problems: string[] = [];
+  const own = id(name);
+  for (const [label, address] of Object.entries(candidate)) {
+    const other = used.get(getAddress(address));
+    if (other !== undefined) {
+      problems.push(`${label} ${address}: already used by VDR ${other}`);
+      continue;
+    }
+    const claimed = await resolver.claimedBy(address).catch(() => ZeroHash);
+    if (claimed !== ZeroHash && claimed !== own) problems.push(`${label} ${address}: claimed in the resolver by name hash ${claimed}`);
+  }
   return problems;
 }
 
@@ -250,14 +459,17 @@ async function main(): Promise<void> {
     info: process.env.KANON_VET_INFO ?? "",
     kanonTimelock: process.env.KANON_VET_KANON_TIMELOCK ?? "",
     pauser: process.env.KANON_VET_PAUSER ?? "",
+    resolver: process.env.KANON_VET_RESOLVER ?? "",
   };
-  if (!params.info || !params.kanonTimelock || !params.pauser) {
-    throw new Error("set KANON_VET_INFO, KANON_VET_KANON_TIMELOCK and KANON_VET_PAUSER");
+  if (!params.info || !params.kanonTimelock || !params.pauser || !params.resolver) {
+    throw new Error("set KANON_VET_INFO, KANON_VET_KANON_TIMELOCK, KANON_VET_PAUSER and KANON_VET_RESOLVER");
   }
+  const info = await ethers.getContractAt("KanonVdrInfo", params.info);
+  for (const line of await describeGovernance(await info.governance(), "vdr")) console.log(line);
   const problems = await vetVdr(params);
   for (const problem of problems) console.log(`FAIL ${problem}`);
   if (problems.length > 0) process.exitCode = 1;
-  else console.log("ok: every contract is the audited build, administered by the Kanon timelock");
+  else console.log("ok: every contract is the audited build, administered by the Kanon timelock, and no other VDR uses it");
 }
 
 if (require.main === module) {
