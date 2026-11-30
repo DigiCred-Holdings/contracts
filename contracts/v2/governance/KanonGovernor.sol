@@ -24,6 +24,8 @@ contract KanonGovernor is
     uint256 public constant MIN_FOR_VOTES = 2;
 
     error GovernorTooFewMembers(uint256 members, uint256 minimum);
+    error GovernorThresholdFixed(uint256 threshold);
+    error GovernorTimelockWithoutCode(address timelock);
 
     constructor(
         string memory name_,
@@ -88,6 +90,17 @@ contract KanonGovernor is
         uint256 members = token().getPastTotalSupply(clock() - 1);
         if (members < MIN_MEMBERS) revert GovernorTooFewMembers(members, MIN_MEMBERS);
         return super._propose(targets, values, calldatas, description, proposer);
+    }
+
+    /// Every member has exactly one vote, so any other threshold either lets non-members propose or nobody at all.
+    function _setProposalThreshold(uint256 newProposalThreshold) internal override {
+        if (newProposalThreshold != 1) revert GovernorThresholdFixed(newProposalThreshold);
+        super._setProposalThreshold(newProposalThreshold);
+    }
+
+    function updateTimelock(TimelockController newTimelock) public override onlyGovernance {
+        if (address(newTimelock).code.length == 0) revert GovernorTimelockWithoutCode(address(newTimelock));
+        super.updateTimelock(newTimelock);
     }
 
     function proposalNeedsQueuing(uint256 proposalId)

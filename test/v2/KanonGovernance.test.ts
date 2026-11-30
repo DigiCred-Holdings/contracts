@@ -371,6 +371,27 @@ describe("v2 Kanon governance", () => {
     expect(await kanon.resolver.exists("wyedu")).to.equal(false);
   });
 
+  it("a passed proposal can't move the proposal threshold off 1 or point the Governor at an address with no code", async () => {
+    const { kanon, members, outsider } = await loadFixture(kanonFixture);
+    const governor = await kanon.governor.getAddress();
+    for (const threshold of [0n, 2n]) {
+      const calldata = kanon.governor.interface.encodeFunctionData("setProposalThreshold", [threshold]);
+      await expect(proposeAndExecute(kanon.governor, [governor], [0n], [calldata], `Threshold ${threshold}`, members.slice(0, 3)))
+        .to.be.revertedWithCustomError(kanon.governor, "GovernorThresholdFixed")
+        .withArgs(threshold);
+    }
+    const toEoa = kanon.governor.interface.encodeFunctionData("updateTimelock", [await outsider.getAddress()]);
+    await expect(proposeAndExecute(kanon.governor, [governor], [0n], [toEoa], "Timelock to an EOA", members.slice(0, 3)))
+      .to.be.revertedWithCustomError(kanon.governor, "GovernorTimelockWithoutCode")
+      .withArgs(await outsider.getAddress());
+    expect(await kanon.governor.proposalThreshold()).to.equal(1n);
+    expect(await kanon.governor.timelock()).to.equal(await kanon.timelock.getAddress());
+    await expect(kanon.governor.connect(members[0]).updateTimelock(await kanon.timelock.getAddress())).to.be.revertedWithCustomError(
+      kanon.governor,
+      "GovernorOnlyExecutor",
+    );
+  });
+
   it("adds a member through a proposal", async () => {
     const { kanon, members, outsider } = await loadFixture(kanonFixture);
     const calldata = kanon.membership.interface.encodeFunctionData("mint", [await outsider.getAddress()]);
