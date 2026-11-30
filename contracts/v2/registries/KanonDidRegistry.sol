@@ -54,7 +54,7 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
     function updateDid(bytes16 orgId, DidDocument calldata doc) external whenNotPaused {
         DidStorage storage s = _s();
         _onlyAdmin(s, orgId);
-        _requireOrgApproved(s, orgId);
+        _requireOrgCanRotate(s, orgId);
         DidRecord storage rec = _existing(s, orgId);
         if (rec.status != KanonTypes.Status.APPROVED && rec.status != KanonTypes.Status.PENDING) revert DidNotActive(orgId);
 
@@ -210,6 +210,12 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
 
     function _requireOrgApproved(DidStorage storage s, bytes16 orgId) private view {
         if (s.orgs.statusOf(orgId) != KanonTypes.Status.APPROVED) revert OrgNotApproved(orgId);
+    }
+
+    /// A SUSPENDED org can rotate, so a replaced admin swaps exposed keys before governance reinstates the org.
+    function _requireOrgCanRotate(DidStorage storage s, bytes16 orgId) private view {
+        KanonTypes.Status status = s.orgs.statusOf(orgId);
+        if (status != KanonTypes.Status.APPROVED && status != KanonTypes.Status.SUSPENDED) revert OrgNotApproved(orgId);
     }
 
     function _existing(DidStorage storage s, bytes16 orgId) private view returns (DidRecord storage rec) {

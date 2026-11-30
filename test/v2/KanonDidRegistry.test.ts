@@ -296,11 +296,28 @@ describe("KanonDidRegistry", function () {
       await expect(dids.connect(admin).updateDid(orgId, validDoc())).to.emit(dids, "DidUpdated").withArgs(orgId);
     });
 
-    it("needs an APPROVED org and a PENDING or APPROVED DID", async function () {
-      const { dids, orgs, roles, others } = reg;
+    it("works while the org is SUSPENDED, so a replaced admin rotates keys before reinstatement", async function () {
+      const { dids, orgs, roles } = reg;
+      await dids.connect(roles.governance).setDidStatus(orgId, Status.APPROVED);
       await orgs.connect(roles.governance).setOrgStatus(orgId, Status.SUSPENDED);
-      await expect(dids.connect(admin).updateDid(orgId, validDoc())).to.be.revertedWithCustomError(dids, "OrgNotApproved");
-      await orgs.connect(roles.governance).setOrgStatus(orgId, Status.APPROVED);
+      await orgs.connect(roles.governance).replaceAdmin(orgId, member.address);
+      await expect(dids.connect(admin).updateDid(orgId, validDoc()))
+        .to.be.revertedWithCustomError(dids, "NotOrgAdmin")
+        .withArgs(orgId, admin.address);
+      await expect(dids.connect(member).updateDid(orgId, validDoc())).to.emit(dids, "DidUpdated").withArgs(orgId);
+      expect(await dids.stateOf(orgId)).to.deep.equal([BigInt(Status.APPROVED), BigInt(Status.SUSPENDED)]);
+    });
+
+    it("needs an APPROVED or SUSPENDED org and a PENDING or APPROVED DID", async function () {
+      const { dids, orgs, roles, others } = reg;
+      for (const status of [Status.ARCHIVED, Status.REVOKED]) {
+        const closed = await registerOrg(reg, others[6 + status]);
+        await dids.connect(others[6 + status]).registerDid(closed, validDoc());
+        await orgs.connect(roles.governance).setOrgStatus(closed, status);
+        await expect(dids.connect(others[6 + status]).updateDid(closed, validDoc()))
+          .to.be.revertedWithCustomError(dids, "OrgNotApproved")
+          .withArgs(closed);
+      }
       const gov = dids.connect(roles.governance);
       await gov.setDidStatus(orgId, Status.APPROVED);
       for (const status of [Status.SUSPENDED, Status.ARCHIVED, Status.REVOKED]) {
