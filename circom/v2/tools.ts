@@ -12,7 +12,7 @@ export const CIRCUIT = join(ROOT, "circom/v2", `${NAME}.circom`);
 export const MANIFEST = join(ROOT, "circom/v2/manifest.json");
 export const VKEY = join(ROOT, "circom/v2", `${NAME}_DEV.vkey.json`);
 export const VERIFIER = join(ROOT, "contracts/v2/verifiers/KanonNrVerifierV2.sol");
-export const BUILD = join(ROOT, "build/circom/v2");
+export const BUILD = process.env.KANON_CIRCUIT_BUILD ?? join(ROOT, "build/circom/v2");
 
 export interface Manifest {
   circuit: string;

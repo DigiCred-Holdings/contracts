@@ -31,6 +31,10 @@ const I32 = 2n ** 31n;
 const SDK_VECTORS = join(ROOT, "../sdk/test/vectors/revocation-v2.json");
 const VECTORS_FILE = existsSync(SDK_VECTORS) ? SDK_VECTORS : join(ROOT, "test/v2/vectors/revocation-v2.json");
 
+// circom/v2/ci.sh proves with a throwaway zkey, since the dev zkey is not tracked. Proofs then verify against that
+// zkey's own vkey, and only the checks that tie the tracked vkey to the dev zkey are skipped.
+const THROWAWAY_ZKEY = process.env.KANON_CIRCUIT_THROWAWAY_ZKEY === "1";
+
 const at = (template: string, line: number): RegExp => new RegExp(`template ${template}_\\d+ line: ${line}\\b`);
 const LINE = {
   hits: at("Select", 48),
@@ -51,6 +55,7 @@ let zeros: bigint[];
 let manifest: Manifest;
 let vectors: Vectors;
 let vkey: snarkjs.VerificationKey;
+let proverVkey: snarkjs.VerificationKey;
 let wasm: string;
 let zkey: string;
 
@@ -163,6 +168,7 @@ describe("KNR-2 circuit kanon_nonrev_v2 (dev setup)", function (): void {
     vkey = JSON.parse(readFileSync(VKEY, "utf8")) as snarkjs.VerificationKey;
     wasm = join(BUILD, manifest.files.wasm);
     zkey = join(BUILD, manifest.files.zkey);
+    proverVkey = THROWAWAY_ZKEY ? await snarkjs.zKey.exportVerificationKey(zkey) : vkey;
     presentation = presentationInput(vectors);
     honest = await snarkjs.groth16.fullProve(presentation, wasm, zkey);
   });
@@ -187,10 +193,12 @@ describe("KNR-2 circuit kanon_nonrev_v2 (dev setup)", function (): void {
 
     it("matches the manifest, the tracked vkey and the generated verifier", async (): Promise<void> => {
       expect(manifest.dev).to.equal(true);
-      expect(sha256File(zkey)).to.equal(manifest.zkeySha256);
       expect(sha256File(wasm)).to.equal(manifest.wasmSha256);
       expect(keccak256(readFileSync(VKEY))).to.equal(manifest.vkeyHash);
-      expect(await snarkjs.zKey.exportVerificationKey(zkey)).to.deep.equal(vkey);
+      if (!THROWAWAY_ZKEY) {
+        expect(sha256File(zkey)).to.equal(manifest.zkeySha256);
+        expect(await snarkjs.zKey.exportVerificationKey(zkey)).to.deep.equal(vkey);
+      }
 
       const sol = readFileSync(VERIFIER, "utf8");
       expect(sol).to.include("pragma solidity 0.8.24;");
@@ -218,7 +226,7 @@ describe("KNR-2 circuit kanon_nonrev_v2 (dev setup)", function (): void {
         pr.tagSalt,
       ]);
       expect(honest.publicSignals).to.deep.equal(pr.publicSignals);
-      expect(await snarkjs.groth16.verify(vkey, honest.publicSignals, honest.proof)).to.equal(true);
+      expect(await snarkjs.groth16.verify(proverVkey, honest.publicSignals, honest.proof)).to.equal(true);
     });
 
     it("the sdk devProof fixture verifies against the tracked vkey", async (): Promise<void> => {
@@ -241,21 +249,21 @@ describe("KNR-2 circuit kanon_nonrev_v2 (dev setup)", function (): void {
       const input = statementInput({ holder: 0, leaves: final, mask, triples: [[0, 0, 0n], [0, 0, 0n]], nonce: 77n, tagSalt: 99n });
       const { proof, publicSignals } = await snarkjs.groth16.fullProve(input, wasm, zkey);
       expect(publicSignals[0]).to.equal(vectors.tree.final.root);
-      expect(await snarkjs.groth16.verify(vkey, publicSignals, proof)).to.equal(true);
+      expect(await snarkjs.groth16.verify(proverVkey, publicSignals, proof)).to.equal(true);
     });
 
     for (let i = 0; i < 6; i++) {
       it(`rejects the honest proof with ${nameOf(i)} changed`, async (): Promise<void> => {
         const pub = honest.publicSignals.slice();
         pub[i] = (BigInt(pub[i]) + 1n).toString();
-        expect(await snarkjs.groth16.verify(vkey, pub, honest.proof)).to.equal(false);
+        expect(await snarkjs.groth16.verify(proverVkey, pub, honest.proof)).to.equal(false);
       });
     }
 
     it("rejects the honest proof with nonce and tagSalt swapped", async (): Promise<void> => {
       const pub = honest.publicSignals.slice();
       [pub[2], pub[5]] = [pub[5], pub[2]];
-      expect(await snarkjs.groth16.verify(vkey, pub, honest.proof)).to.equal(false);
+      expect(await snarkjs.groth16.verify(proverVkey, pub, honest.proof)).to.equal(false);
     });
   });
 
@@ -366,6 +374,24 @@ describe("KNR-2 circuit kanon_nonrev_v2 (dev setup)", function (): void {
       const input = statementInput({ holder: 1, leaves: before, mask, triples: none, nonce: 5n, tagSalt: 6n });
       expect(input.root.toString()).to.equal(vectors.tree.steps[5].root);
       await witness(input);
+    });
+  });
+
+  describe("unlinkability (NFR-007)", (): void => {
+    it("two presentations of one credential share only the tree state, the cred def and the revealed statement", async (): Promise<void> => {
+      const final = leavesAfterStep(8);
+      const mask = Array<number>(16).fill(0);
+      const none: Triple[] = [[0, 0, 0n], [0, 0, 0n]];
+      const prove = (nonce: bigint, tagSalt: bigint): Promise<{ proof: snarkjs.Groth16Proof; publicSignals: string[] }> =>
+        snarkjs.groth16.fullProve(statementInput({ holder: 0, leaves: final, mask, triples: none, nonce, tagSalt }), wasm, zkey);
+      const one = await prove(11n, 12n);
+      const two = await prove(21n, 22n);
+      const shared = one.publicSignals.map((v, i) => (v === two.publicSignals[i] ? nameOf(i) : null)).filter((n) => n !== null);
+      expect(shared).to.deep.equal(["root", "credDefFelt", "revealDigest"]);
+      const otherHolder = vectors.holders[1].attrs.map(BigInt);
+      expect(one.publicSignals[3]).to.equal(digest(otherHolder, mask, none).toString());
+      expect(one.proof.pi_a).to.not.deep.equal(two.proof.pi_a);
+      expect(await snarkjs.groth16.verify(proverVkey, two.publicSignals, two.proof)).to.equal(true);
     });
   });
 });

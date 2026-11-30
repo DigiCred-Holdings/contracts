@@ -29,6 +29,19 @@ jobs:
       - name: solhint (contracts/v2)
         run: npm run lint:v2
 
+  circuit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: KNR-2 circuit compile pins and soundness tests (throwaway setup)
+        run: bash circom/v2/ci.sh
+
   coverage:
     runs-on: ubuntu-latest
     steps:
