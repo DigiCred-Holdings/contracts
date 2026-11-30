@@ -3,24 +3,45 @@ import hre, { ethers, network } from "hardhat";
 import { loadFixture, mine } from "@nomicfoundation/hardhat-network-helpers";
 import { Signer } from "ethers";
 import { KanonMembership } from "../../typechain-types";
-import { KANON_QUORUM_PERCENT, KanonDeployment, deployKanon } from "../../scripts/v2/deploy";
-import { DEV_CHAIN_IDS, chainKind, deployGovernance, proposeAndExecute } from "../../scripts/v2/lib";
+import { KANON_QUORUM_PERCENT, KanonDeployment, deployKanon, deployVdr } from "../../scripts/v2/deploy";
+import {
+  DEV_CHAIN_IDS,
+  GovernanceDeployment,
+  MIN_FOR_VOTES,
+  MIN_MEMBERS,
+  chainKind,
+  deployGovernance,
+  proposeAndExecute,
+} from "../../scripts/v2/lib";
 import { deployMockOrgSource, deployVdrInfo, roleAddresses } from "./platformHelpers";
 import { roleHolders } from "../../scripts/v2/verify-vdr";
 
 const VOTING = { votingDelay: 2, votingPeriod: 10, quorumPercent: 60, timelockDelay: 3600 };
 const CANCELED = 2n;
 const DEFEATED = 3n;
+const SUCCEEDED = 4n;
+const AGAINST = 0;
+const FOR = 1;
+const ABSTAIN = 2;
 
 describe("v2 KanonMembership", () => {
-  async function membershipFixture(): Promise<{ membership: KanonMembership; owner: Signer; a: Signer; b: Signer }> {
-    const [owner, a, b] = await ethers.getSigners();
+  interface MembershipFixture {
+    membership: KanonMembership;
+    owner: Signer;
+    a: Signer;
+    b: Signer;
+    c: Signer;
+    d: Signer;
+  }
+
+  async function membershipFixture(): Promise<MembershipFixture> {
+    const [owner, a, b, c, d] = await ethers.getSigners();
     const membership = (await ethers.deployContract("KanonMembership", [
       "Kanon Membership",
       "KANON",
       await owner.getAddress(),
     ])) as unknown as KanonMembership;
-    return { membership, owner, a, b };
+    return { membership, owner, a, b, c, d };
   }
 
   it("mints sequential ids from 1 and self-delegates", async () => {
@@ -37,7 +58,7 @@ describe("v2 KanonMembership", () => {
   });
 
   it("refuses delegation to another address, before and after mint and by signature", async () => {
-    const { membership, owner, a, b } = await loadFixture(membershipFixture);
+    const { membership, owner, a, b, c, d } = await loadFixture(membershipFixture);
     await expect(membership.connect(a).delegate(b)).to.be.revertedWithCustomError(membership, "SelfDelegationOnly");
     await membership.mint(a);
     for (const to of [b, ethers.ZeroAddress]) {
@@ -62,6 +83,7 @@ describe("v2 KanonMembership", () => {
     expect(await membership.getVotes(a)).to.equal(1n);
     expect(await membership.getVotes(b)).to.equal(0n);
     await membership.connect(a).delegate(a);
+    for (const m of [c, d, owner]) await membership.mint(m);
     await membership.burn(1);
     expect(await membership.getVotes(a)).to.equal(0n);
     await membership.mint(a);
@@ -94,7 +116,7 @@ describe("v2 KanonMembership", () => {
   });
 
   it("only the owner mints and burns, burn removes the vote", async () => {
-    const { membership, a, b } = await loadFixture(membershipFixture);
+    const { membership, a, b, c, d } = await loadFixture(membershipFixture);
     await expect(membership.connect(a).mint(a))
       .to.be.revertedWithCustomError(membership, "OwnableUnauthorizedAccount")
       .withArgs(await a.getAddress());
@@ -107,12 +129,25 @@ describe("v2 KanonMembership", () => {
       membership,
       "OwnableUnauthorizedAccount",
     );
+    for (const m of [b, c, d]) await membership.mint(m);
     await membership.burn(1);
     expect(await membership.balanceOf(a)).to.equal(0n);
     expect(await membership.getVotes(a)).to.equal(0n);
     await membership.mint(a);
-    expect(await membership.ownerOf(2)).to.equal(await a.getAddress());
+    expect(await membership.ownerOf(5)).to.equal(await a.getAddress());
     expect(await membership.getVotes(a)).to.equal(1n);
+  });
+
+  it("refuses a burn that would leave fewer than 3 members", async () => {
+    const { membership, a, b, c, d } = await loadFixture(membershipFixture);
+    expect(await membership.MIN_MEMBERS()).to.equal(BigInt(MIN_MEMBERS));
+    for (const m of [a, b, c]) await membership.mint(m);
+    await expect(membership.burn(1)).to.be.revertedWithCustomError(membership, "TooFewMembers").withArgs(2n, 3n);
+    expect(await membership.balanceOf(a)).to.equal(1n);
+    await membership.mint(d);
+    await membership.burn(1);
+    expect(await membership.balanceOf(a)).to.equal(0n);
+    await expect(membership.burn(2)).to.be.revertedWithCustomError(membership, "TooFewMembers").withArgs(2n, 3n);
   });
 });
 
@@ -208,31 +243,34 @@ describe("v2 Kanon governance", () => {
     expect(await kanon.resolver.hasRole(await kanon.resolver.REGISTRAR_ROLE(), outsider)).to.equal(false);
   });
 
-  it("defaults to quorum 50 percent, so one of two Kanon members passes a proposal", async () => {
-    const [, m1, m2, pauser] = await ethers.getSigners();
+  it("defaults to quorum 50 percent, so 2 of 3 Kanon members pass a proposal", async () => {
+    const [, m1, m2, m3, pauser] = await ethers.getSigners();
     const kanon = await deployKanon({
       ...VOTING,
       quorumPercent: undefined,
       pauser: await pauser.getAddress(),
-      members: [await m1.getAddress(), await m2.getAddress()],
+      members: await Promise.all([m1, m2, m3].map((m) => m.getAddress())),
     });
     expect(KANON_QUORUM_PERCENT).to.equal(50);
     expect(await kanon.governor["quorumNumerator()"]()).to.equal(50n);
     await mine(1);
-    expect(await kanon.governor.quorum((await ethers.provider.getBlockNumber()) - 1)).to.equal(1n);
+    expect(await kanon.governor.quorum((await ethers.provider.getBlockNumber()) - 1)).to.equal(2n);
     const { targets, values, calldatas } = await registerCall(kanon, "wyedu");
-    await proposeAndExecute(kanon.governor, targets, values, calldatas, "Register wyedu with one vote", [m2]);
+    await expect(
+      proposeAndExecute(kanon.governor, targets, values, calldatas, "Register wyedu with one vote", [m2, m2]),
+    ).to.be.rejectedWith(/at least 2 distinct voters/);
+    await proposeAndExecute(kanon.governor, targets, values, calldatas, "Register wyedu with two votes", [m2, m3]);
     expect(await kanon.resolver.exists("wyedu")).to.equal(true);
   });
 
   it("contracts-1: on a real chain proposeAndExecute waits for blocks and never uses hardhat_mine or evm_increaseTime", async () => {
-    const [, m1, m2, pauser] = await ethers.getSigners();
+    const [, m1, m2, m3, pauser] = await ethers.getSigners();
     const kanon = await deployKanon({
       votingDelay: 1,
       votingPeriod: 10,
       timelockDelay: 2,
       pauser: await pauser.getAddress(),
-      members: [await m1.getAddress(), await m2.getAddress()],
+      members: await Promise.all([m1, m2, m3].map((m) => m.getAddress())),
     });
     const { targets, values, calldatas } = await registerCall(kanon, "wyedu");
     expect(await chainKind()).to.equal("dev");
@@ -251,7 +289,7 @@ describe("v2 Kanon governance", () => {
     const producer = setInterval(() => void original({ method: "evm_mine", params: [] }), 100);
     process.env.KANON_CHAIN_POLL_MS = "20";
     try {
-      await proposeAndExecute(kanon.governor, targets, values, calldatas, "Register wyedu on a real chain", [m1], "real");
+      await proposeAndExecute(kanon.governor, targets, values, calldatas, "Register wyedu on a real chain", [m1, m2], "real");
     } finally {
       clearInterval(producer);
       delete process.env.KANON_CHAIN_POLL_MS;
@@ -270,19 +308,20 @@ describe("v2 Kanon governance", () => {
     expect([...DEV_CHAIN_IDS]).to.not.include(BigInt(hre.config.networks["besu-ajna"].chainId ?? 0));
   });
 
-  it("keeps quorum a parameter: at 51 percent one of two members is not enough", async () => {
-    const [, m1, m2, pauser] = await ethers.getSigners();
+  it("keeps quorum a parameter: at 51 percent 2 of 5 members are not enough", async () => {
+    const signers = await ethers.getSigners();
+    const members = signers.slice(1, 6);
     const kanon = await deployKanon({
       ...VOTING,
       quorumPercent: 51,
-      pauser: await pauser.getAddress(),
-      members: [await m1.getAddress(), await m2.getAddress()],
+      pauser: await signers[6].getAddress(),
+      members: await Promise.all(members.map((m) => m.getAddress())),
     });
     await mine(1);
-    expect(await kanon.governor.quorum((await ethers.provider.getBlockNumber()) - 1)).to.equal(2n);
+    expect(await kanon.governor.quorum((await ethers.provider.getBlockNumber()) - 1)).to.equal(3n);
     const { targets, values, calldatas } = await registerCall(kanon, "wyedu");
     await expect(
-      proposeAndExecute(kanon.governor, targets, values, calldatas, "Register wyedu with one vote", [m1]),
+      proposeAndExecute(kanon.governor, targets, values, calldatas, "Register wyedu with two votes", members.slice(0, 2)),
     ).to.be.revertedWithCustomError(kanon.governor, "GovernorUnexpectedProposalState");
     expect(await kanon.resolver.exists("wyedu")).to.equal(false);
   });
@@ -398,5 +437,191 @@ describe("v2 Kanon governance", () => {
       kanon.timelock,
       "TimelockUnexpectedOperationState",
     );
+  });
+});
+
+describe("v2 governance minimums: 3 members, 2 FOR votes", () => {
+  interface MinFixture {
+    g: GovernanceDeployment;
+    members: Signer[];
+    outsider: Signer;
+  }
+
+  async function threeMembers(): Promise<MinFixture> {
+    const signers = await ethers.getSigners();
+    const members = signers.slice(1, 4);
+    const g = await deployGovernance({
+      ...VOTING,
+      quorumPercent: 51,
+      name: "Min",
+      symbol: "MIN",
+      members: await Promise.all(members.map((m) => m.getAddress())),
+    });
+    return { g, members, outsider: signers[4] };
+  }
+
+  async function noop(g: GovernanceDeployment, description: string): Promise<{ target: string; calldata: string; id: bigint }> {
+    const target = await g.membership.getAddress();
+    const calldata = g.membership.interface.encodeFunctionData("name");
+    const id = await g.governor.hashProposal([target], [0n], [calldata], ethers.id(description));
+    return { target, calldata, id };
+  }
+
+  async function stateAfterVotes(g: GovernanceDeployment, voters: Signer[], supports: number[]): Promise<bigint> {
+    const description = `No-op ${supports.join(",")}`;
+    const { target, calldata, id } = await noop(g, description);
+    await g.governor.connect(voters[0]).propose([target], [0n], [calldata], description);
+    await mine(VOTING.votingDelay + 1);
+    for (let i = 0; i < supports.length; i++) await g.governor.connect(voters[i]).castVote(id, supports[i]);
+    await mine(VOTING.votingPeriod + 1);
+    return g.governor.state(id);
+  }
+
+  it("exposes the minimums the scripts mirror", async () => {
+    const { g } = await loadFixture(threeMembers);
+    expect(await g.governor.MIN_MEMBERS()).to.equal(BigInt(MIN_MEMBERS));
+    expect(await g.governor.MIN_FOR_VOTES()).to.equal(BigInt(MIN_FOR_VOTES));
+    expect(await g.membership.MIN_MEMBERS()).to.equal(BigInt(MIN_MEMBERS));
+  });
+
+  it("1 FOR of 3 fails", async () => {
+    const { g, members } = await loadFixture(threeMembers);
+    expect(await stateAfterVotes(g, members, [FOR])).to.equal(DEFEATED);
+  });
+
+  it("2 FOR of 3 passes", async () => {
+    const { g, members } = await loadFixture(threeMembers);
+    expect(await stateAfterVotes(g, members, [FOR, FOR])).to.equal(SUCCEEDED);
+  });
+
+  it("2 FOR and 1 AGAINST passes", async () => {
+    const { g, members } = await loadFixture(threeMembers);
+    expect(await stateAfterVotes(g, members, [FOR, AGAINST, FOR])).to.equal(SUCCEEDED);
+  });
+
+  it("1 FOR and 2 ABSTAIN fails, abstain does not count toward quorum", async () => {
+    const { g, members } = await loadFixture(threeMembers);
+    expect(await stateAfterVotes(g, members, [FOR, ABSTAIN, ABSTAIN])).to.equal(DEFEATED);
+  });
+
+  it("2 FOR and 2 AGAINST fails", async () => {
+    const { g, members, outsider } = await loadFixture(threeMembers);
+    await g.membership.mint(await outsider.getAddress());
+    await mine(1);
+    expect(await stateAfterVotes(g, [...members, outsider], [FOR, AGAINST, FOR, AGAINST])).to.equal(DEFEATED);
+  });
+
+  it("quorum never drops below 2 FOR votes, whatever the fraction", async () => {
+    const signers = await ethers.getSigners();
+    const members = signers.slice(1, 4);
+    const g = await deployGovernance({
+      ...VOTING,
+      quorumPercent: 1,
+      name: "Low",
+      symbol: "LOW",
+      members: await Promise.all(members.map((m) => m.getAddress())),
+    });
+    await mine(1);
+    expect(await g.governor.quorum(BigInt(await ethers.provider.getBlockNumber()) - 1n)).to.equal(2n);
+    expect(await stateAfterVotes(g, members, [FOR])).to.equal(DEFEATED);
+  });
+
+  it("refuses a proposal while the Governor has fewer than 3 members", async () => {
+    const [owner, m1, m2] = await ethers.getSigners();
+    const membership = await ethers.deployContract("KanonMembership", ["Two", "TWO", owner.address]);
+    const timelock = await ethers.deployContract("KanonTimelock", [60, [], [ethers.ZeroAddress], owner.address]);
+    const governor = await ethers.deployContract("KanonGovernor", [
+      "Two",
+      await membership.getAddress(),
+      await timelock.getAddress(),
+      1,
+      5,
+      51,
+    ]);
+    await membership.mint(m1.address);
+    await membership.mint(m2.address);
+    await mine(1);
+    const target = await membership.getAddress();
+    const calldata = membership.interface.encodeFunctionData("name");
+    await expect(governor.connect(m1).propose([target], [0n], [calldata], "No-op"))
+      .to.be.revertedWithCustomError(governor, "GovernorTooFewMembers")
+      .withArgs(2n, 3n);
+    await membership.mint(owner.address);
+    await mine(1);
+    await expect(governor.connect(m1).propose([target], [0n], [calldata], "No-op")).to.emit(governor, "ProposalCreated");
+  });
+
+  it("defeats a proposal whose snapshot has fewer than 3 voters, even with 2 FOR", async () => {
+    const [owner, m1, m2, m3] = await ethers.getSigners();
+    const votes = await ethers.deployContract("MockVotes");
+    const timelock = await ethers.deployContract("KanonTimelock", [60, [], [ethers.ZeroAddress], owner.address]);
+    const governor = await ethers.deployContract("KanonGovernor", [
+      "Shrunk",
+      await votes.getAddress(),
+      await timelock.getAddress(),
+      2,
+      5,
+      51,
+    ]);
+    for (const [i, m] of [m1, m2, m3].entries()) await votes.mint(m.address, i + 1);
+    await mine(1);
+    const target = await votes.getAddress();
+    const calldata = votes.interface.encodeFunctionData("name");
+    await governor.connect(m1).propose([target], [0n], [calldata], "No-op");
+    const id = await governor.hashProposal([target], [0n], [calldata], ethers.id("No-op"));
+    await votes.burn(3);
+    await mine(2);
+    await governor.connect(m1).castVote(id, FOR);
+    await governor.connect(m2).castVote(id, FOR);
+    await mine(6);
+    expect(await governor.state(id)).to.equal(DEFEATED);
+  });
+
+  it("removing a member through governance reverts while only 3 remain, and works once a 4th joins", async () => {
+    const signers = await ethers.getSigners();
+    const members = signers.slice(1, 4);
+    const outsider = signers[4];
+    const kanon = await deployKanon({
+      ...VOTING,
+      pauser: await signers[5].getAddress(),
+      members: await Promise.all(members.map((m) => m.getAddress())),
+    });
+    const membershipAddress = await kanon.membership.getAddress();
+    const burn = kanon.membership.interface.encodeFunctionData("burn", [3n]);
+    await expect(
+      proposeAndExecute(kanon.governor, [membershipAddress], [0n], [burn], "Remove member 3", members.slice(0, 2)),
+    ).to.be.revertedWithCustomError(kanon.membership, "TooFewMembers");
+    expect(await kanon.membership.balanceOf(members[2])).to.equal(1n);
+
+    const mint = kanon.membership.interface.encodeFunctionData("mint", [await outsider.getAddress()]);
+    const both = [membershipAddress, membershipAddress];
+    await proposeAndExecute(kanon.governor, both, [0n, 0n], [mint, burn], "Replace member 3", members.slice(0, 2));
+    expect(await kanon.membership.balanceOf(members[2])).to.equal(0n);
+    expect(await kanon.membership.balanceOf(outsider)).to.equal(1n);
+  });
+
+  it("deploy scripts refuse fewer than 3 distinct members", async () => {
+    const [, m1, m2, m3, pauser] = await ethers.getSigners();
+    const two = [m1.address, m2.address];
+    await expect(deployGovernance({ ...VOTING, name: "Two", symbol: "TWO", members: two })).to.be.rejectedWith(
+      /at least 3 distinct members, got 2/,
+    );
+    await expect(deployKanon({ ...VOTING, pauser: pauser.address, members: [...two, m2.address] })).to.be.rejectedWith(
+      /at least 3 distinct members, got 2/,
+    );
+    const kanon = await deployKanon({ ...VOTING, pauser: pauser.address, members: [...two, m3.address] });
+    await expect(
+      deployVdr({
+        ...VOTING,
+        kanon,
+        name: "two",
+        governanceOrgId: "0x3f2504e04f8941d39a0c0305e82c3301",
+        governanceOrgName: "Two",
+        endpoint: "https://two.example",
+        members: two,
+        pauser: pauser.address,
+        verifier: ethers.ZeroAddress,
+      }),
+    ).to.be.rejectedWith(/at least 3 distinct members, got 2/);
   });
 });

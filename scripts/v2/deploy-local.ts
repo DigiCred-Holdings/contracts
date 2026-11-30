@@ -11,12 +11,11 @@ async function main(): Promise<void> {
   const [, memberA, memberB, memberC, pauser] = await ethers.getSigners();
   const voters = [memberA, memberB, memberC];
   const members = await Promise.all(voters.map((s) => s.getAddress()));
-  const kanonMembers = members.slice(0, 2);
   const pauserAddress = await pauser.getAddress();
 
   // this script always deploys the dev verifier, so refuse a non dev chain before anything is deployed
   requireVerifierAllowed(true, await requireDeployableChain(ethers.provider));
-  const kanon = await deployKanon({ ...VOTING, pauser: pauserAddress, members: kanonMembers });
+  const kanon = await deployKanon({ ...VOTING, pauser: pauserAddress, members });
   const verifier = await ethers.deployContract("KanonNrVerifierV2");
   await verifier.waitForDeployment();
   const vdr = await deployVdr({
@@ -31,7 +30,7 @@ async function main(): Promise<void> {
     pauser: pauserAddress,
     verifier: await verifier.getAddress(),
   });
-  await registerVdrViaKanon(kanon, vdr, "", [memberA]);
+  await registerVdrViaKanon(kanon, vdr, "", [memberA, memberB]);
 
   const chainId = (await ethers.provider.getNetwork()).chainId.toString();
   const out = {

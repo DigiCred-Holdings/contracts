@@ -33,7 +33,7 @@ describe("v2 deployVdr", function () {
     const pauserAddr = await pauser.getAddress();
     const verifier = await deployMockVerifier();
 
-    const kanon = await deployKanon({ ...KANON_TIMING, pauser: pauserAddr, members: members.slice(0, 2) });
+    const kanon = await deployKanon({ ...KANON_TIMING, pauser: pauserAddr, members });
     const vdr = await deployVdr({
       ...VOTING,
       kanon,
@@ -47,7 +47,7 @@ describe("v2 deployVdr", function () {
     });
 
     expect(await kanon.resolver.exists("wyedu")).to.equal(false);
-    await registerVdrViaKanon(kanon, vdr, "https://meta.example/wyedu", [m1]);
+    await registerVdrViaKanon(kanon, vdr, "https://meta.example/wyedu", [m1, m2]);
     expect(await kanon.resolver.infoOf("wyedu")).to.equal(await vdr.info.getAddress());
     expect(await kanon.governor["quorumNumerator()"]()).to.equal(50n);
 
@@ -131,9 +131,9 @@ describe("v2 deployVdr", function () {
   });
 
   it("verify-vdr passes a deployVdr stack and flags one an outsider controls", async () => {
-    const [, m1, m2, outsider, pauser] = await ethers.getSigners();
+    const [, m1, m2, outsider, pauser, m3] = await ethers.getSigners();
     const verifier = await deployMockVerifier();
-    const kanon = await deployKanon({ ...KANON_TIMING, pauser: pauser.address, members: [m1.address, m2.address] });
+    const kanon = await deployKanon({ ...KANON_TIMING, pauser: pauser.address, members: [m1.address, m2.address, m3.address] });
     const vdr = await deployVdr({
       ...VOTING,
       kanon,
@@ -141,7 +141,7 @@ describe("v2 deployVdr", function () {
       governanceOrgId: GOVERNANCE_ORG_ID,
       governanceOrgName: "Wyoming Education Governance",
       endpoint: "https://governance.wyedu.example",
-      members: [m1.address, m2.address],
+      members: [m1.address, m2.address, m3.address],
       pauser: pauser.address,
       verifier: await verifier.getAddress(),
     });
@@ -170,9 +170,9 @@ describe("v2 deployVdr", function () {
   });
 
   it("verify-vdr flags a VDR timelock with a canceller, an extra proposer or a foreign Governor", async () => {
-    const [, m1, m2, outsider, pauser] = await ethers.getSigners();
+    const [, m1, m2, outsider, pauser, m3] = await ethers.getSigners();
     const verifier = await deployMockVerifier();
-    const kanon = await deployKanon({ ...KANON_TIMING, pauser: pauser.address, members: [m1.address, m2.address] });
+    const kanon = await deployKanon({ ...KANON_TIMING, pauser: pauser.address, members: [m1.address, m2.address, m3.address] });
     const vdr = await deployVdr({
       ...VOTING,
       kanon,
@@ -180,7 +180,7 @@ describe("v2 deployVdr", function () {
       governanceOrgId: GOVERNANCE_ORG_ID,
       governanceOrgName: "Wyoming Education Governance",
       endpoint: "https://governance.wyedu.example",
-      members: [m1.address, m2.address],
+      members: [m1.address, m2.address, m3.address],
       pauser: pauser.address,
       verifier: await verifier.getAddress(),
     });
@@ -229,9 +229,9 @@ describe("v2 deployVdr", function () {
   });
 
   it("verify-vdr flags a foreign VDR timelock and a Governor wired to another timelock or membership", async () => {
-    const [deployer, m1, m2, , pauser] = await ethers.getSigners();
+    const [deployer, m1, m2, m3, pauser] = await ethers.getSigners();
     const verifier = await deployMockVerifier();
-    const kanon = await deployKanon({ ...KANON_TIMING, pauser: pauser.address, members: [m1.address, m2.address] });
+    const kanon = await deployKanon({ ...KANON_TIMING, pauser: pauser.address, members: [m1.address, m2.address, m3.address] });
     const vdr = await deployVdr({
       ...VOTING,
       kanon,
@@ -239,7 +239,7 @@ describe("v2 deployVdr", function () {
       governanceOrgId: GOVERNANCE_ORG_ID,
       governanceOrgName: "Wyoming Education Governance",
       endpoint: "https://governance.wyedu.example",
-      members: [m1.address, m2.address],
+      members: [m1.address, m2.address, m3.address],
       pauser: pauser.address,
       verifier: await verifier.getAddress(),
     });

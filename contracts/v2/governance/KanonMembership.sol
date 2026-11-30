@@ -7,11 +7,15 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 
 /// One non-transferable vote per member. The owner (the governing timelock) mints and burns. Delegation is self only,
-/// so a vote never moves to a non-member, through delegate or a signed delegateBySig.
+/// so a vote never moves to a non-member, through delegate or a signed delegateBySig. A burn that would leave fewer
+/// than MIN_MEMBERS members reverts, so a member is replaced by minting the new one first.
 contract KanonMembership is ERC721, EIP712, ERC721Votes, Ownable {
+    uint256 public constant MIN_MEMBERS = 3;
+
     uint256 private _nextTokenId = 1;
 
     error AlreadyMember(address account);
+    error TooFewMembers(uint256 remaining, uint256 minimum);
     error NonTransferable();
     error SelfDelegationOnly();
 
@@ -29,6 +33,8 @@ contract KanonMembership is ERC721, EIP712, ERC721Votes, Ownable {
 
     function burn(uint256 tokenId) external onlyOwner {
         _burn(tokenId);
+        uint256 remaining = _getTotalSupply();
+        if (remaining < MIN_MEMBERS) revert TooFewMembers(remaining, MIN_MEMBERS);
     }
 
     function _update(address to, uint256 tokenId, address auth)

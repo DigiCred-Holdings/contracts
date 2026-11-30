@@ -1,8 +1,8 @@
 import { ethers } from "hardhat";
-import { getAddress, isAddress } from "ethers";
+import { ZeroAddress, getAddress, isAddress } from "ethers";
 import { DEPLOY_ALLOWLIST_ADDRESS } from "./lib";
 
-export type AllowlistAction = "add" | "remove" | "upgrade";
+export type AllowlistAction = "add" | "remove" | "upgrade" | "transfer-owner";
 
 export interface AllowlistProposal {
   targets: string[];
@@ -11,7 +11,10 @@ export interface AllowlistProposal {
   description: string;
 }
 
-/** For "add" and "remove" `subjects` are deployer addresses. For "upgrade" it is the one new implementation. */
+/**
+ * For "add" and "remove" `subjects` are deployer addresses. For "upgrade" it is the one new implementation, and for
+ * "transfer-owner" the one new owner.
+ */
 export async function buildAllowlistProposal(
   action: AllowlistAction,
   subjects: string[],
@@ -31,6 +34,11 @@ export async function buildAllowlistProposal(
     if (code === "0x") throw new Error(`no code at implementation ${addresses[0]}`);
     calldatas = [iface.encodeFunctionData("upgradeToAndCall", [addresses[0], "0x"])];
     description = `Upgrade the deploy allowlist to ${addresses[0]}`;
+  } else if (action === "transfer-owner") {
+    if (addresses.length !== 1) throw new Error("transfer-owner takes exactly one new owner address");
+    if (addresses[0] === ZeroAddress) throw new Error("transfer-owner refuses the zero address");
+    calldatas = [iface.encodeFunctionData("transferOwnership", [addresses[0]])];
+    description = `Transfer deploy allowlist ownership to ${addresses[0]}`;
   } else {
     const fn = action === "add" ? "addDeployer" : "removeDeployer";
     calldatas = addresses.map((a) => iface.encodeFunctionData(fn, [a]));
@@ -42,8 +50,10 @@ export async function buildAllowlistProposal(
 async function main(): Promise<void> {
   const action = process.env.KANON_ALLOWLIST_ACTION as AllowlistAction | undefined;
   const subjects = (process.env.KANON_ALLOWLIST_ADDRESSES ?? "").split(",").map((a) => a.trim()).filter((a) => a !== "");
-  if (action !== "add" && action !== "remove" && action !== "upgrade") {
-    throw new Error("set KANON_ALLOWLIST_ACTION to add, remove or upgrade, and KANON_ALLOWLIST_ADDRESSES to a comma list");
+  if (action !== "add" && action !== "remove" && action !== "upgrade" && action !== "transfer-owner") {
+    throw new Error(
+      "set KANON_ALLOWLIST_ACTION to add, remove, upgrade or transfer-owner, and KANON_ALLOWLIST_ADDRESSES to a comma list",
+    );
   }
   const proposal = await buildAllowlistProposal(action, subjects);
   console.log(JSON.stringify({ ...proposal, values: proposal.values.map(String) }, null, 2));

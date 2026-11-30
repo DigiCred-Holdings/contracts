@@ -20,6 +20,11 @@ contract KanonGovernor is
     GovernorVotesQuorumFraction,
     GovernorTimelockControl
 {
+    uint256 public constant MIN_MEMBERS = 3;
+    uint256 public constant MIN_FOR_VOTES = 2;
+
+    error GovernorTooFewMembers(uint256 members, uint256 minimum);
+
     constructor(
         string memory name_,
         IVotes token,
@@ -44,16 +49,45 @@ contract KanonGovernor is
         return super.state(proposalId);
     }
 
-    /// Rounds up, so 51 percent of 3 members is 2 votes and not 1.
+    /// The fraction rounds up, so 51 percent of 3 members is 2 votes and not 1, and it never drops below MIN_FOR_VOTES.
     function quorum(uint256 timepoint)
         public
         view
         override(Governor, GovernorVotesQuorumFraction)
         returns (uint256)
     {
-        return Math.mulDiv(
-            token().getPastTotalSupply(timepoint), quorumNumerator(timepoint), quorumDenominator(), Math.Rounding.Ceil
+        return Math.max(
+            MIN_FOR_VOTES,
+            Math.mulDiv(
+                token().getPastTotalSupply(timepoint), quorumNumerator(timepoint), quorumDenominator(), Math.Rounding.Ceil
+            )
         );
+    }
+
+    /// Only FOR votes count toward quorum, so abstain never helps a proposal pass.
+    function _quorumReached(uint256 proposalId)
+        internal
+        view
+        override(Governor, GovernorCountingSimple)
+        returns (bool)
+    {
+        uint256 snapshot = proposalSnapshot(proposalId);
+        if (token().getPastTotalSupply(snapshot) < MIN_MEMBERS) return false;
+        (, uint256 forVotes,) = proposalVotes(proposalId);
+        return quorum(snapshot) <= forVotes;
+    }
+
+    /// The snapshot is still in the future here, so this checks the last mined block.
+    function _propose(
+        address[] memory targets,
+        uint256[] memory values,
+        bytes[] memory calldatas,
+        string memory description,
+        address proposer
+    ) internal override returns (uint256) {
+        uint256 members = token().getPastTotalSupply(clock() - 1);
+        if (members < MIN_MEMBERS) revert GovernorTooFewMembers(members, MIN_MEMBERS);
+        return super._propose(targets, values, calldatas, description, proposer);
     }
 
     function proposalNeedsQueuing(uint256 proposalId)

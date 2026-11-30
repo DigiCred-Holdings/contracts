@@ -10,10 +10,11 @@ import {
   proposeAndExecute,
   requireDeployAllowlistOwner,
   requireDeployableChain,
+  requireMinMembers,
   requireVerifierAllowed,
 } from "./lib";
 
-// quorum rounds up, so 50 percent of two members is one vote
+// quorum is max(2 FOR votes, 50 percent rounded up), so 3 members need 2 and 5 need 3
 export const KANON_QUORUM_PERCENT = 50;
 export const DEFAULT_GRACE_SECONDS = 60;
 
@@ -71,6 +72,7 @@ async function deployUups(name: string, args: unknown[]): Promise<BaseContract> 
 }
 
 export async function deployKanon(p: DeployKanonParams): Promise<KanonDeployment> {
+  requireMinMembers(p.members);
   await requireDeployableChain(ethers.provider);
   await requireDeployAllowlistOwner();
   const hasher = await ethers.deployContract("PoseidonT4");
@@ -96,6 +98,7 @@ export async function deployKanon(p: DeployKanonParams): Promise<KanonDeployment
 }
 
 export async function deployVdr(p: DeployVdrParams): Promise<VdrDeployment> {
+  requireMinMembers(p.members);
   const chainId = await requireDeployableChain(ethers.provider);
   const verifier = await ethers.getContractAt("IKanonNrVerifier", p.verifier);
   requireVerifierAllowed(await verifier.IS_DEV(), chainId);

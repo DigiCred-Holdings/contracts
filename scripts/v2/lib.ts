@@ -35,6 +35,17 @@ export async function requireDeployableChain(provider: Pick<Provider, "getNetwor
   return chainId;
 }
 
+// mirrors KanonGovernor.MIN_MEMBERS, KanonGovernor.MIN_FOR_VOTES and KanonMembership.MIN_MEMBERS
+export const MIN_MEMBERS = 3;
+export const MIN_FOR_VOTES = 2;
+
+export function requireMinMembers(members: readonly string[]): void {
+  const unique = new Set(members.map((m) => getAddress(m)));
+  if (unique.size < MIN_MEMBERS) {
+    throw new Error(`governance needs at least ${MIN_MEMBERS} distinct members, got ${unique.size}`);
+  }
+}
+
 export interface VotingParams {
   votingDelay: number;
   votingPeriod: number;
@@ -55,6 +66,7 @@ export interface GovernanceDeployment {
 }
 
 export async function deployGovernance(p: GovernanceParams): Promise<GovernanceDeployment> {
+  requireMinMembers(p.members);
   const [deployer] = await ethers.getSigners();
   const deployerAddress = await deployer.getAddress();
 
@@ -177,7 +189,9 @@ export async function proposeAndExecute(
   kind?: ChainKind,
 ): Promise<bigint> {
   const chain = kind ?? (await chainKind());
-  if (voters.length === 0) throw new Error("proposeAndExecute needs at least one voter");
+  if (new Set(await Promise.all(voters.map((v) => v.getAddress()))).size < MIN_FOR_VOTES) {
+    throw new Error(`proposeAndExecute needs at least ${MIN_FOR_VOTES} distinct voters`);
+  }
   const descriptionHash = ethers.id(description);
   const proposalId = await governor.hashProposal(targets, values, calldatas, descriptionHash);
 

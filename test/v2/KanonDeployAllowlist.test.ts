@@ -145,8 +145,8 @@ describe("v2 KanonDeployAllowlist", function () {
 
   it("deployKanon hands ownership to the Kanon timelock and a proposal then changes the list", async function () {
     const { allowlist } = await loadFixture(fixture);
-    const [deployer, m1, m2, , pauser, , newDeployer] = signers;
-    const kanon = await deployKanon({ ...VOTING, pauser: pauser.address, members: [m1.address, m2.address] });
+    const [deployer, m1, m2, m3, pauser, , newDeployer, newOwner] = signers;
+    const kanon = await deployKanon({ ...VOTING, pauser: pauser.address, members: [m1.address, m2.address, m3.address] });
     const timelock = await kanon.timelock.getAddress();
     expect(kanon.deployAllowlistHandedOver).to.equal(true);
     expect(await allowlist.owner()).to.equal(timelock);
@@ -157,25 +157,36 @@ describe("v2 KanonDeployAllowlist", function () {
     expect((await vetAllowlist(timelock)).problems).to.deep.equal([]);
 
     const add = await buildAllowlistProposal("add", [newDeployer.address]);
-    await proposeAndExecute(kanon.governor, add.targets, add.values, add.calldatas, add.description, [m1]);
+    await proposeAndExecute(kanon.governor, add.targets, add.values, add.calldatas, add.description, [m1, m2]);
     expect(await allowlist.canDeploy(newDeployer.address)).to.equal(true);
 
     const remove = await buildAllowlistProposal("remove", [deployer.address]);
-    await proposeAndExecute(kanon.governor, remove.targets, remove.values, remove.calldatas, remove.description, [m1]);
+    await proposeAndExecute(kanon.governor, remove.targets, remove.values, remove.calldatas, remove.description, [m1, m2]);
     expect(await allowlist.canDeploy(deployer.address)).to.equal(false);
 
     const next = await (await ethers.deployContract("KanonDeployAllowlist")).getAddress();
     const upgrade = await buildAllowlistProposal("upgrade", [next]);
-    await proposeAndExecute(kanon.governor, upgrade.targets, upgrade.values, upgrade.calldatas, upgrade.description, [m1]);
+    await proposeAndExecute(kanon.governor, upgrade.targets, upgrade.values, upgrade.calldatas, upgrade.description, [m1, m2]);
     expect(await implementationOf(DEPLOY_ALLOWLIST_ADDRESS)).to.equal(next);
     expect(await allowlist.getAllDeployers()).to.deep.equal([newDeployer.address, signers[1].address]);
     expect(await vetAllowlist(timelock)).to.deep.equal({ problems: [], deployers: [newDeployer.address, signers[1].address] });
+
+    const handover = await buildAllowlistProposal("transfer-owner", [newOwner.address]);
+    expect(handover.description).to.equal(`Transfer deploy allowlist ownership to ${newOwner.address}`);
+    await proposeAndExecute(kanon.governor, handover.targets, handover.values, handover.calldatas, handover.description, [m2, m3]);
+    expect(await allowlist.owner()).to.equal(newOwner.address);
+    await expect(allowlist.connect(newOwner).removeDeployer(signers[1].address)).to.emit(allowlist, "DeployerRemoved");
+    expect(await allowlist.getAllDeployers()).to.deep.equal([newDeployer.address]);
   });
 
   it("deployKanon refuses to start when the signer does not own the allowlist", async function () {
     await predeploy(signers[3].address, []);
     await expect(
-      deployKanon({ ...VOTING, pauser: signers[4].address, members: [signers[1].address, signers[2].address] }),
+      deployKanon({
+        ...VOTING,
+        pauser: signers[4].address,
+        members: [signers[1].address, signers[2].address, signers[3].address],
+      }),
     ).to.be.rejectedWith(/owned by .*not the deploying signer/);
   });
 
@@ -229,5 +240,9 @@ describe("v2 KanonDeployAllowlist", function () {
     await expect(buildAllowlistProposal("add", ["0x1234"])).to.be.rejectedWith(/not an address/);
     await expect(buildAllowlistProposal("add", [signers[1].address, signers[1].address])).to.be.rejectedWith(/duplicate/);
     await expect(buildAllowlistProposal("upgrade", [signers[1].address])).to.be.rejectedWith(/no code/);
+    await expect(buildAllowlistProposal("transfer-owner", [signers[1].address, signers[2].address])).to.be.rejectedWith(
+      /exactly one new owner/,
+    );
+    await expect(buildAllowlistProposal("transfer-owner", [ethers.ZeroAddress])).to.be.rejectedWith(/zero address/);
   });
 });

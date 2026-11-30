@@ -32,7 +32,7 @@ The driver writes `report.json` with a pass, fail, not run or info status per sc
 
 | Id | What |
 |---|---|
-| S01 | Kanon governance registered the VDR in the resolver, Kanon has 2 members and quorum 50 percent |
+| S01 | Kanon governance registered the VDR in the resolver, Kanon has 3 members, quorum 50 percent and needs 2 FOR votes |
 | S02 | VDR governance registers schools A, B, C, a governed schema, and grants it to A and B, in one proposal |
 | S03 | each school registers its DID through ACA-Py, it starts `PENDING` |
 | S04 | `registerCredDef` is refused while the DID is `PENDING` |
