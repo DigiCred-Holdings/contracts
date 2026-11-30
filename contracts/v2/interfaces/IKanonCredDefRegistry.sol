@@ -89,8 +89,9 @@ interface IKanonCredDefRegistry {
 
     /// Current state of every layer. `did` is the issuer org DID status (NONE when it has none). `schemaOwnerOrg` is
     /// the status of the schema owner org (the governance org for a GOVERNED schema). `authorized` is true when every
-    /// layer is APPROVED or ARCHIVED, since ARCHIVED keeps past credentials valid. `grant` is reported only and is not
-    /// part of `authorized`. The VDR layer is checked by clients through the resolver registry.
+    /// layer is APPROVED or ARCHIVED, since ARCHIVED keeps past credentials valid. The issuer org, DID and schema owner
+    /// org layers also pass when SUSPENDED: a suspended org issues nothing new but its past credentials stay valid.
+    /// `grant` is reported only and is not part of `authorized`. The VDR layer is checked by clients through the resolver registry.
     function authorization(bytes16 issuerOrgId, bytes16 credDefId) external view returns (Authorization memory);
 
     function signatureType() external pure returns (string memory);

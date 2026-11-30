@@ -39,6 +39,11 @@ library KanonTypes {
         return s == Status.APPROVED || s == Status.ARCHIVED;
     }
 
+    /// For org and DID layers. A SUSPENDED issuer can't issue but its past credentials stay valid (Dave, 30 Nov 2026).
+    function isTrustedIssuer(Status s) internal pure returns (bool) {
+        return s == Status.SUSPENDED || isTrusted(s);
+    }
+
     /// RFC 9562 version 4: version nibble 0x4, variant bits 0b10.
     function isUuidV4(bytes16 uuid) internal pure returns (bool) {
         return uint8(uuid[6]) >> 4 == 4 && uint8(uuid[8]) >> 6 == 2;

@@ -345,7 +345,7 @@ describe("KanonCredDefRegistry", function () {
   });
 
   describe("authorization", function () {
-    it("reports every layer and needs all but the grant APPROVED", async function () {
+    it("reports every layer and needs all but the grant trusted", async function () {
       const { credDefs, schemas, orgs, roles, governanceOrgId } = reg;
       const id = await credDef();
       let a = await credDefs.authorization(issuerOrg, id);
@@ -370,7 +370,7 @@ describe("KanonCredDefRegistry", function () {
       await orgs.connect(roles.governance).setOrgStatus(issuerOrg, Status.SUSPENDED);
       a = await credDefs.authorization(issuerOrg, id);
       expect(a.issuerOrg).to.equal(Status.SUSPENDED);
-      expect(a.authorized).to.equal(false);
+      expect(a.authorized).to.equal(true);
       await orgs.connect(roles.governance).setOrgStatus(issuerOrg, Status.APPROVED);
 
       await credDefs.connect(roles.governance).setCredDefStatus(issuerOrg, id, Status.SUSPENDED);
@@ -391,7 +391,7 @@ describe("KanonCredDefRegistry", function () {
         .withArgs(governanceOrgId, governedId, issuerOrg);
     });
 
-    it("needs the schema owner org to be trusted", async function () {
+    it("needs the schema owner org to be trusted, and a suspended owner keeps it", async function () {
       const { credDefs, schemas, orgs, roles, others } = reg;
       const ownerAdmin = others[5];
       const ownerOrg = await registerOrg(reg, ownerAdmin);
@@ -401,21 +401,41 @@ describe("KanonCredDefRegistry", function () {
       const id = await credDef(ownerOrg, schemaId);
       expect((await credDefs.authorization(issuerOrg, id)).authorized).to.equal(true);
 
-      for (const status of [Status.SUSPENDED, Status.REVOKED]) {
+      const cases: [number, boolean][] = [
+        [Status.SUSPENDED, true],
+        [Status.REVOKED, false],
+      ];
+      for (const [status, authorized] of cases) {
         await orgs.connect(roles.governance).setOrgStatus(ownerOrg, status);
         const a = await credDefs.authorization(issuerOrg, id);
         expect(a.schemaOwnerOrg).to.equal(status);
         expect([a.credDef, a.issuerOrg, a.schema, a.grant]).to.deep.equal(Array(4).fill(BigInt(Status.APPROVED)));
-        expect(a.authorized).to.equal(false);
+        expect(a.authorized, `owner ${status}`).to.equal(authorized);
       }
     });
 
-    it("includes the issuer org DID layer, which must be APPROVED or ARCHIVED", async function () {
+    it("registerCredDef reverts while the schema owner org is SUSPENDED, even with an APPROVED grant", async function () {
+      const { credDefs, schemas, orgs, roles, others } = reg;
+      const ownerAdmin = others[5];
+      const ownerOrg = await registerOrg(reg, ownerAdmin);
+      const schemaId = uuidV4();
+      await schemas.connect(ownerAdmin).registerOrgSchema(ownerOrg, schemaId, "Badge", "1.0", ["level"]);
+      await schemas.connect(ownerAdmin).setGrant(ownerOrg, schemaId, issuerOrg, Status.APPROVED);
+      await orgs.connect(roles.governance).setOrgStatus(ownerOrg, Status.SUSPENDED);
+      expect(await schemas.grantStatusOf(ownerOrg, schemaId, issuerOrg)).to.equal(Status.APPROVED);
+      await expect(credDefs.connect(issuerMember).registerCredDef(issuerOrg, uuidV4(), ownerOrg, schemaId, "t", VALUE, NO_REV))
+        .to.be.revertedWithCustomError(credDefs, "OrgNotApproved")
+        .withArgs(ownerOrg);
+      await orgs.connect(roles.governance).setOrgStatus(ownerOrg, Status.APPROVED);
+      await credDef(ownerOrg, schemaId);
+    });
+
+    it("includes the issuer org DID layer, which must be APPROVED, SUSPENDED or ARCHIVED", async function () {
       const { credDefs, dids, roles } = reg;
       const id = await credDef();
       const gov = dids.connect(roles.governance);
       const cases: [number, boolean][] = [
-        [Status.SUSPENDED, false],
+        [Status.SUSPENDED, true],
         [Status.APPROVED, true],
         [Status.ARCHIVED, true],
         [Status.REVOKED, false],
@@ -436,7 +456,7 @@ describe("KanonCredDefRegistry", function () {
       expect(a.schemaOwnerOrg).to.equal(await orgs.statusOf(governanceOrgId));
     });
 
-    it("ARCHIVED layers keep past credentials valid, SUSPENDED and REVOKED do not", async function () {
+    it("ARCHIVED layers and a SUSPENDED issuer keep past credentials valid, REVOKED does not", async function () {
       const { credDefs, schemas, orgs, roles, governanceOrgId } = reg;
       const archivedCredDef = await credDef();
       await credDefs.connect(issuerAdmin).setCredDefStatus(issuerOrg, archivedCredDef, Status.ARCHIVED);

@@ -879,6 +879,54 @@ describe("KanonRevocationRegistry", function () {
       expect(await verify(p)).to.equal(Result.OK);
     });
 
+    it("a credential issued before its org is suspended still verifies, and reinstating restores issuance", async function () {
+      const authorized = async (): Promise<boolean> => (await reg.credDefs.authorization(f.issuerOrg, f.credDefId)).authorized;
+      const p = await accepted(reg.verifier, await root());
+      expect(await authorized()).to.equal(true);
+      expect(await verify(p)).to.equal(Result.OK);
+
+      const orgs = reg.orgs.connect(reg.roles.governance);
+      await orgs.setOrgStatus(f.issuerOrg, Status.SUSPENDED);
+      const a = await reg.credDefs.authorization(f.issuerOrg, f.credDefId);
+      expect(a.issuerOrg).to.equal(Status.SUSPENDED);
+      expect(a.authorized).to.equal(true);
+      expect(await verify(p)).to.equal(Result.OK);
+      await expect(
+        reg.revocations.connect(f.issuerMember).insertLeaves(f.issuerOrg, f.credDefId, [randomLeaf()]),
+      ).to.be.revertedWithCustomError(reg.revocations, "OrgNotApproved").withArgs(f.issuerOrg);
+
+      await revoke([1]);
+      expect(await root()).to.equal(tree.root());
+      const afterRevoke = await accepted(reg.verifier, await root());
+      expect(await verify(afterRevoke)).to.equal(Result.OK);
+      await time.increase(GRACE_SECONDS + 1);
+      expect(await verify(p)).to.equal(Result.ROOT_NOT_ACCEPTED);
+      expect(await authorized()).to.equal(true);
+
+      await orgs.setOrgStatus(f.issuerOrg, Status.APPROVED);
+      expect(await authorized()).to.equal(true);
+      expect(await verify(afterRevoke)).to.equal(Result.OK);
+      await insert([randomLeaf()]);
+      expect(await root()).to.equal(tree.root());
+    });
+
+    it("a credential issued before its issuer DID is suspended still verifies, and inserts wait for reinstating", async function () {
+      const p = await accepted(reg.verifier, await root());
+      const dids = reg.dids.connect(reg.roles.governance);
+      await dids.setDidStatus(f.issuerOrg, Status.SUSPENDED);
+      const a = await reg.credDefs.authorization(f.issuerOrg, f.credDefId);
+      expect(a.did).to.equal(Status.SUSPENDED);
+      expect(a.authorized).to.equal(true);
+      expect(await verify(p)).to.equal(Result.OK);
+      await expect(
+        reg.revocations.connect(f.issuerMember).insertLeaves(f.issuerOrg, f.credDefId, [randomLeaf()]),
+      ).to.be.revertedWithCustomError(reg.revocations, "DidNotApproved").withArgs(f.issuerOrg);
+      await revoke([2]);
+      await dids.setDidStatus(f.issuerOrg, Status.APPROVED);
+      await insert([randomLeaf()]);
+      expect(await root()).to.equal(tree.root());
+    });
+
     it("pins the circuit per tree: after setActiveCircuit(2) an old tree still uses verifier 1", async function () {
       const r = reg.revocations;
       const v2 = await deployMockVerifier(ethers.id("vkey 2"), false);

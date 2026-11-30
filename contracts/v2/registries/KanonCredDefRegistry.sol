@@ -61,6 +61,7 @@ contract KanonCredDefRegistry is KanonRegistryBase, IKanonCredDefRegistry {
         (KanonTypes.Status schemaStatus,, uint256 attrCount) = _schemaState(s, schemaOwnerOrgId, schemaId);
         if (schemaStatus == KanonTypes.Status.NONE) revert SchemaNotFound(schemaOwnerOrgId, schemaId);
         if (schemaStatus != KanonTypes.Status.APPROVED) revert SchemaNotApproved(schemaOwnerOrgId, schemaId);
+        if (s.orgs.statusOf(schemaOwnerOrgId) != KanonTypes.Status.APPROVED) revert OrgNotApproved(schemaOwnerOrgId);
         if (s.schemas.grantStatusOf(schemaOwnerOrgId, schemaId, issuerOrgId) != KanonTypes.Status.APPROVED) {
             revert GrantNotApproved(schemaOwnerOrgId, schemaId, issuerOrgId);
         }
@@ -126,8 +127,8 @@ contract KanonCredDefRegistry is KanonRegistryBase, IKanonCredDefRegistry {
         (a.schema, a.schemaKind,) = _schemaState(s, cd.schemaOwnerOrgId, cd.schemaId);
         a.grant = s.schemas.grantStatusOf(cd.schemaOwnerOrgId, cd.schemaId, issuerOrgId);
         a.schemaOwnerOrg = s.orgs.statusOf(cd.schemaOwnerOrgId);
-        a.authorized = KanonTypes.isTrusted(a.credDef) && KanonTypes.isTrusted(a.issuerOrg) && KanonTypes.isTrusted(a.did)
-            && KanonTypes.isTrusted(a.schema) && KanonTypes.isTrusted(a.schemaOwnerOrg);
+        a.authorized = KanonTypes.isTrusted(a.credDef) && KanonTypes.isTrustedIssuer(a.issuerOrg)
+            && KanonTypes.isTrustedIssuer(a.did) && KanonTypes.isTrusted(a.schema) && KanonTypes.isTrustedIssuer(a.schemaOwnerOrg);
     }
 
     function signatureType() external pure returns (string memory) {

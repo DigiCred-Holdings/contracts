@@ -60,9 +60,9 @@ Ids follow `<ownerDid>/anoncreds/v0/<TYPE>/<uuid>`. The registry record is looke
 
 - Resolve: `{ issuerId: <DID of record.issuerOrgId>, schemaId: <id built from record.schemaOwnerOrgId + record.schemaId>, type: "CL", tag, value: JSON.parse(utf8(record.value)) }`.
 - Check `keccak256(record.value) == record.valueHash`, otherwise `internalError`.
-- `credentialDefinitionMetadata.kanon`: `{ vdr, vdrActive, authorization: { credDef, issuerOrg, did, schema, grant, schemaOwnerOrg, schemaKind, authorized }, revocation? }`. `authorization` comes from `KanonCredDefRegistry.authorization`. `did` is the issuer org DID status, and `authorized` needs it `APPROVED` or `ARCHIVED` like the other layers (pending Dave). `grant` is informational: it gates `registerCredDef` only and is not part of `authorized`.
+- `credentialDefinitionMetadata.kanon`: `{ vdr, vdrActive, authorization: { credDef, issuerOrg, did, schema, grant, schemaOwnerOrg, schemaKind, authorized }, revocation? }`. `authorization` comes from `KanonCredDefRegistry.authorization`. `did` is the issuer org DID status, and `authorized` needs it `APPROVED`, `SUSPENDED` or `ARCHIVED` like the issuer org. The issuer org, DID and schema owner org pass when `SUSPENDED`, because a suspended issuer's past credentials stay valid (Dave, 30 Nov 2026). The cred def and schema pass only when `APPROVED` or `ARCHIVED`. `grant` is informational: it gates `registerCredDef` only and is not part of `authorized`.
 - `revocation` is present only when `record.revRegId != 0`: `{ revRegId: <full REV_REG_DEF id>, type: "KANON_NONREV_V2", registry: <KanonVdrInfo.revocationRegistry>, circuit, depth: 24, graceSeconds }`.
-- Register: `registerCredDef(org, newUuid, schemaOwner, schemaUuid, tag, utf8(JSON value), revRegId)`. `issuerId` must equal the configured org DID. The issuer org DID must be `APPROVED` (pending Dave).
+- Register: `registerCredDef(org, newUuid, schemaOwner, schemaUuid, tag, utf8(JSON value), revRegId)`. `issuerId` must equal the configured org DID. The issuer org DID must be `APPROVED` (pending Dave). The schema owner org must be `APPROVED` too, so nothing new lands under a suspended owner's schema.
   - `revRegId` is a new uuid v4 when the caller asks for Kanon revocation (`kanon_revocable`), otherwise zero. It never changes after registration.
   - Refuse a value that has a `revocation` key, whatever `revRegId` is. Refuse a revocable cred def whose schema has more than 16 attributes.
 
@@ -91,7 +91,8 @@ After the AnonCreds proof check passes, for every `did:kanon` cred def reference
 5. A verifier hook that has no Kanon client for the current profile rejects any presentation with a `did:kanon` id.
 
 - Ids from other methods are left alone.
-- `authorization.did` is part of `authorized`, so a cred def whose issuer DID is not `APPROVED` or `ARCHIVED` fails.
+- `authorization.did` is part of `authorized`, so a cred def whose issuer DID is not `APPROVED`, `SUSPENDED` or `ARCHIVED` fails.
+- A `SUSPENDED` issuer org or issuer DID never fails a presentation on its own. It only blocks new cred defs and new KNR-2 leaves. Clients must not add their own status check on top of `authorized` that rejects it.
 - `authorization.grant` is not a layer. A revoked or suspended grant never fails a presentation. Clients must not add it back.
 - Reject by default. A config flag may relax it to a warning for tests only.
 - Relying parties: a member key of the issuer org can register a second, non-revocable cred def under the same org DID (even with the same CL `value`), and VER-001 accepts it. To rely on revocation, restrict revocable credentials by `cred_def_id` in the proof request, not only by `schema_id` and `issuer_id` (`REVOCATION.md` section 8).
