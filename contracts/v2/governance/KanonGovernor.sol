@@ -22,10 +22,19 @@ contract KanonGovernor is
 {
     uint256 public constant MIN_MEMBERS = 3;
     uint256 public constant MIN_FOR_VOTES = 2;
+    /// 7 days of 5 s blocks.
+    uint48 public constant MAX_VOTING_DELAY = 120_960;
+    uint32 public constant MAX_VOTING_PERIOD = 120_960;
+    /// The highest percent at which every Governor of 3 or more members still passes a proposal with one member missing.
+    uint256 public constant MAX_QUORUM_PERCENT = 66;
 
     error GovernorTooFewMembers(uint256 members, uint256 minimum);
     error GovernorThresholdFixed(uint256 threshold);
     error GovernorTimelockWithoutCode(address timelock);
+    error GovernorTimelockNotProposer(address timelock);
+    error GovernorVotingDelayTooLong(uint256 delay, uint256 maximum);
+    error GovernorVotingPeriodTooLong(uint256 period, uint256 maximum);
+    error GovernorQuorumTooHigh(uint256 percent, uint256 maximum);
 
     constructor(
         string memory name_,
@@ -98,8 +107,24 @@ contract KanonGovernor is
         super._setProposalThreshold(newProposalThreshold);
     }
 
+    function _setVotingDelay(uint48 newVotingDelay) internal override {
+        if (newVotingDelay > MAX_VOTING_DELAY) revert GovernorVotingDelayTooLong(newVotingDelay, MAX_VOTING_DELAY);
+        super._setVotingDelay(newVotingDelay);
+    }
+
+    function _setVotingPeriod(uint32 newVotingPeriod) internal override {
+        if (newVotingPeriod > MAX_VOTING_PERIOD) revert GovernorVotingPeriodTooLong(newVotingPeriod, MAX_VOTING_PERIOD);
+        super._setVotingPeriod(newVotingPeriod);
+    }
+
+    function _updateQuorumNumerator(uint256 newQuorumNumerator) internal override {
+        if (newQuorumNumerator > MAX_QUORUM_PERCENT) revert GovernorQuorumTooHigh(newQuorumNumerator, MAX_QUORUM_PERCENT);
+        super._updateQuorumNumerator(newQuorumNumerator);
+    }
+
     function updateTimelock(TimelockController newTimelock) public override onlyGovernance {
         if (address(newTimelock).code.length == 0) revert GovernorTimelockWithoutCode(address(newTimelock));
+        if (!newTimelock.hasRole(newTimelock.PROPOSER_ROLE(), address(this))) revert GovernorTimelockNotProposer(address(newTimelock));
         super.updateTimelock(newTimelock);
     }
 

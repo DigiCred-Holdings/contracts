@@ -53,6 +53,7 @@ export const ZERO_ROOT = 4246502362692190979724870399051092888131299617337206362
 /** Governance settings Kanon members accept for a VDR or for Kanon itself. Delays are blocks, the timelock is seconds. */
 export interface GovernancePolicy {
   minQuorumPercent: bigint;
+  maxQuorumPercent: bigint;
   maxVotingDelay: bigint;
   minVotingPeriod: bigint;
   maxVotingPeriod: bigint;
@@ -62,6 +63,7 @@ export interface GovernancePolicy {
 
 export const GOVERNANCE_POLICY: GovernancePolicy = {
   minQuorumPercent: 50n,
+  maxQuorumPercent: 66n,
   maxVotingDelay: 120_960n,
   minVotingPeriod: 1n,
   maxVotingPeriod: 120_960n,
@@ -367,8 +369,10 @@ export async function vetGovernance(g: Governance, prefix: string, policy: Gover
     governor.proposalThreshold(),
   ]);
   if (threshold !== 1n) problems.push(`${prefix}Governor ${g.governor}: proposalThreshold() is ${threshold}, expected 1`);
-  if (quorum < policy.minQuorumPercent || quorum > 100n) {
-    problems.push(`${prefix}Governor ${g.governor}: quorum is ${quorum} percent, policy allows ${policy.minQuorumPercent} to 100`);
+  if (quorum < policy.minQuorumPercent || quorum > policy.maxQuorumPercent) {
+    problems.push(
+      `${prefix}Governor ${g.governor}: quorum is ${quorum} percent, policy allows ${policy.minQuorumPercent} to ${policy.maxQuorumPercent}`,
+    );
   }
   if (delay > policy.maxVotingDelay) {
     problems.push(`${prefix}Governor ${g.governor}: votingDelay() is ${delay} blocks, policy allows at most ${policy.maxVotingDelay}`);

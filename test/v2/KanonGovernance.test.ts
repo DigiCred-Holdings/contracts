@@ -1,7 +1,7 @@
 import { expect } from "chai";
 import hre, { ethers, network } from "hardhat";
 import { loadFixture, mine } from "@nomicfoundation/hardhat-network-helpers";
-import { Signer } from "ethers";
+import { BaseContract, Signer } from "ethers";
 import { KanonMembership } from "../../typechain-types";
 import { KANON_QUORUM_PERCENT, KanonDeployment, deployKanon, deployVdr } from "../../scripts/v2/deploy";
 import {
@@ -391,6 +391,59 @@ describe("v2 Kanon governance", () => {
       kanon.governor,
       "GovernorOnlyExecutor",
     );
+  });
+
+  it("a passed proposal can't freeze the Governor through its settings, the timelock delay or the last proposer or executor", async () => {
+    const { kanon, members } = await loadFixture(kanonFixture);
+    const voters = members.slice(0, 3);
+    const g = kanon.governor;
+    const t = kanon.timelock;
+    const governor = await g.getAddress();
+    const timelock = await t.getAddress();
+    const unbound = await ethers.deployContract("KanonTimelock", [60, [], [ethers.ZeroAddress], ethers.ZeroAddress]);
+    const cases: [BaseContract, string, unknown[], string][] = [
+      [g, "setVotingDelay", [120_961n], "GovernorVotingDelayTooLong"],
+      [g, "setVotingPeriod", [120_961n], "GovernorVotingPeriodTooLong"],
+      [g, "updateQuorumNumerator", [67n], "GovernorQuorumTooHigh"],
+      [g, "updateTimelock", [await unbound.getAddress()], "GovernorTimelockNotProposer"],
+      [t, "updateDelay", [7n * 86_400n + 1n], "TimelockDelayTooLong"],
+      [t, "revokeRole", [await t.PROPOSER_ROLE(), governor], "TimelockLastHolder"],
+      [t, "revokeRole", [await t.EXECUTOR_ROLE(), ethers.ZeroAddress], "TimelockLastHolder"],
+    ];
+    for (const [contract, fn, args, error] of cases) {
+      const calldata = contract.interface.encodeFunctionData(fn, args);
+      await expect(proposeAndExecute(g, [await contract.getAddress()], [0n], [calldata], `${fn} ${error}`, voters)).to.be.revertedWithCustomError(
+        contract,
+        error,
+      );
+    }
+
+    const bounds = [
+      g.interface.encodeFunctionData("setVotingDelay", [await g.MAX_VOTING_DELAY()]),
+      g.interface.encodeFunctionData("setVotingPeriod", [await g.MAX_VOTING_PERIOD()]),
+      g.interface.encodeFunctionData("updateQuorumNumerator", [await g.MAX_QUORUM_PERCENT()]),
+    ];
+    await proposeAndExecute(g, [governor, governor, governor], [0n, 0n, 0n], bounds, "Settings at the bounds", voters);
+    // 66 percent of 5 members is 4 votes
+    await proposeAndExecute(g, [timelock], [0n], [t.interface.encodeFunctionData("updateDelay", [await t.MAX_DELAY()])], "Delay at the bound", members.slice(0, 4));
+    expect(await g.votingDelay()).to.equal(120_960n);
+    expect(await g.votingPeriod()).to.equal(120_960n);
+    expect(await g["quorumNumerator()"]()).to.equal(66n);
+    expect(await t.getMinDelay()).to.equal(7n * 86_400n);
+    await proposeAndExecute(g, [governor], [0n], [g.interface.encodeFunctionData("setVotingDelay", [2n])], "Still governable", members.slice(0, 4));
+    expect(await g.votingDelay()).to.equal(2n);
+  });
+
+  it("refuses governance settings out of bounds at deploy", async () => {
+    const [, m1, m2, m3] = await ethers.getSigners();
+    const members = [m1.address, m2.address, m3.address];
+    const base = { ...VOTING, name: "Bad", symbol: "BAD", members };
+    const governor = await ethers.getContractFactory("KanonGovernor");
+    const timelock = await ethers.getContractFactory("KanonTimelock");
+    await expect(deployGovernance({ ...base, quorumPercent: 67 })).to.be.revertedWithCustomError(governor, "GovernorQuorumTooHigh");
+    await expect(deployGovernance({ ...base, votingDelay: 120_961 })).to.be.revertedWithCustomError(governor, "GovernorVotingDelayTooLong");
+    await expect(deployGovernance({ ...base, votingPeriod: 120_961 })).to.be.revertedWithCustomError(governor, "GovernorVotingPeriodTooLong");
+    await expect(deployGovernance({ ...base, timelockDelay: 7 * 86_400 + 1 })).to.be.revertedWithCustomError(timelock, "TimelockDelayTooLong");
   });
 
   it("adds a member through a proposal", async () => {

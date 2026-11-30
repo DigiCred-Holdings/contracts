@@ -230,7 +230,7 @@ describe("v2 verify-vdr", () => {
     const s = await deployStack(40);
     const problems = await s.vet();
     expect(problems).to.deep.equal([
-      `vdrGovernor ${await s.vdr.governor.getAddress()}: quorum is 40 percent, policy allows 50 to 100`,
+      `vdrGovernor ${await s.vdr.governor.getAddress()}: quorum is 40 percent, policy allows 50 to 66`,
     ]);
   });
 
