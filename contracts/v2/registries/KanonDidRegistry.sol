@@ -67,7 +67,12 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
     }
 
     function setDidStatus(bytes16 orgId, KanonTypes.Status to) external whenNotPaused onlyRole(GOVERNANCE_ROLE) {
-        DidRecord storage rec = _existing(_s(), orgId);
+        DidStorage storage s = _s();
+        DidRecord storage rec = _existing(s, orgId);
+        // the governance org DID names every governed schema, so like the org it is never closed (SCH-007)
+        if (orgId == s.orgs.governanceOrgId() && (to == KanonTypes.Status.REVOKED || to == KanonTypes.Status.ARCHIVED)) {
+            revert GovernanceOrgNotClosable(orgId);
+        }
         KanonTypes.Status from = rec.status;
         KanonTypes.requireTransition(from, to, true);
         rec.status = to;

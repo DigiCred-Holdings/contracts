@@ -435,6 +435,32 @@ describe("KanonDidRegistry", function () {
         .withArgs(Status.ARCHIVED, Status.APPROVED);
     });
 
+    it("SCH-007: the governance org DID can be suspended and approved again but never REVOKED or ARCHIVED", async function () {
+      const { dids, roles, governanceOrgId } = reg;
+      const gov = dids.connect(roles.governance);
+      await gov.registerDid(governanceOrgId, validDoc());
+      await gov.setDidStatus(governanceOrgId, Status.APPROVED);
+      for (const to of [Status.REVOKED, Status.ARCHIVED]) {
+        await expect(gov.setDidStatus(governanceOrgId, to))
+          .to.be.revertedWithCustomError(dids, "GovernanceOrgNotClosable")
+          .withArgs(governanceOrgId);
+      }
+      await gov.setDidStatus(governanceOrgId, Status.SUSPENDED);
+      for (const to of [Status.REVOKED, Status.ARCHIVED]) {
+        await expect(gov.setDidStatus(governanceOrgId, to)).to.be.revertedWithCustomError(dids, "GovernanceOrgNotClosable");
+      }
+      await expect(gov.setDidStatus(governanceOrgId, Status.APPROVED))
+        .to.emit(dids, "DidStatusChanged")
+        .withArgs(governanceOrgId, Status.SUSPENDED, Status.APPROVED, true);
+      await expect(gov.updateDid(governanceOrgId, validDoc())).to.emit(dids, "DidUpdated").withArgs(governanceOrgId);
+
+      await dids.connect(admin).registerDid(orgId, validDoc());
+      await gov.setDidStatus(orgId, Status.APPROVED);
+      await expect(gov.setDidStatus(orgId, Status.REVOKED))
+        .to.emit(dids, "DidStatusChanged")
+        .withArgs(orgId, Status.APPROVED, Status.REVOKED, true);
+    });
+
     it("governance can't revoke a PENDING DID, the org fixes it with updateDid and governance approves", async function () {
       const { dids, roles } = reg;
       const gov = dids.connect(roles.governance);

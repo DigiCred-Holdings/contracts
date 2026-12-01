@@ -64,6 +64,7 @@ interface IKanonDidRegistry {
     error InvalidFragment(bytes32 id);
     error InvalidPublicKey();
     error ZeroAddress();
+    error GovernanceOrgNotClosable(bytes16 orgId);
 
     event DidRegistered(bytes16 indexed orgId, KanonTypes.Status status);
     event DidUpdated(bytes16 indexed orgId);

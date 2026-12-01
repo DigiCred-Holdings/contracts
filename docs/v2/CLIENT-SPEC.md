@@ -42,7 +42,7 @@ Binding behaviour for every v2 client: the sdk (`@ajna-inc/kanon-sdk/v2`), credo
 ### DID status and registrar (pending Dave)
 
 - Create: `registerDid(org, doc)`. The new DID is `PENDING` while the VDR setting `didApprovalRequired` is true (the default) and `APPROVED` at once when it is false. A `PENDING` DID resolves like any other, with `didStatus: PENDING`.
-- Only VDR governance changes DID status, through `setDidStatus` (for example `PENDING` to `APPROVED`, one proposal can batch many). There is no `deactivateDid`.
+- Only VDR governance changes DID status, through `setDidStatus` (for example `PENDING` to `APPROVED`, one proposal can batch many). There is no `deactivateDid`. The governance org DID can be `SUSPENDED` but never `REVOKED` or `ARCHIVED` (`GovernanceOrgNotClosable`).
 - Update: `updateDid(org, doc)` for key rotation, by the org admin, while the DID is `PENDING` or `APPROVED`.
 - Deactivate: always a clear failure, "not supported, DID status is changed by VDR governance". No transaction is sent.
 
