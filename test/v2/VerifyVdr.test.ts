@@ -1,10 +1,12 @@
 import { expect } from "chai";
 import { ethers, upgrades } from "hardhat";
+import { mine, time } from "@nomicfoundation/hardhat-network-helpers";
+import { getCreateAddress } from "ethers";
 import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
 import { KanonDeployment, VdrDeployment, deployKanon, deployVdr, registerGovernanceDid, registerVdrViaKanon } from "../../scripts/v2/deploy";
-import { proposeAndExecute } from "../../scripts/v2/lib";
+import { proposeAndExecute, withProposer } from "../../scripts/v2/lib";
 import { VetParams, ZERO_ROOT, describeGovernance, describeVdr, membersOf, vetVdr } from "../../scripts/v2/verify-vdr";
-import { KanonOrgRegistry, KanonRevocationRegistry } from "../../typechain-types";
+import { KanonGovernor, KanonOrgRegistry, KanonRevocationRegistry, KanonSchemaRegistry } from "../../typechain-types";
 import { deployMockOrgSource, deployVdrInfo } from "./platformHelpers";
 import { ALL_CAPS, Status, deployMockVerifier, deployRegistries, minimalDidDoc, uuidV4 } from "./helpers";
 
@@ -449,5 +451,152 @@ describe("v2 verify-vdr foreign governance", () => {
     ]);
 
     expect(await vetWith({ governor, timelock, membership })).to.deep.equal([]);
+  });
+});
+
+interface Passed {
+  targets: string[];
+  values: bigint[];
+  calldatas: string[];
+  descriptionHash: string;
+}
+
+/** Proposes and passes a proposal without queueing it, so a test can queue or execute it inside another tx. */
+async function pass(governor: KanonGovernor, targets: string[], calldatas: string[], description: string, voters: HardhatEthersSigner[]): Promise<Passed> {
+  const values = targets.map(() => 0n);
+  const bound = withProposer(description, voters[0].address);
+  const descriptionHash = ethers.id(bound);
+  await governor.connect(voters[0]).propose(targets, values, calldatas, bound);
+  const proposalId = await governor.hashProposal(targets, values, calldatas, descriptionHash);
+  await mine(VOTING.votingDelay + 1);
+  for (const voter of voters) await governor.connect(voter).castVote(proposalId, 1);
+  await mine(VOTING.votingPeriod + 1);
+  return { targets, values, calldatas, descriptionHash };
+}
+
+/** Any contract that makes several calls in one tx. Here a delay 0 timelock the attacker controls. */
+async function deployBundler(attacker: HardhatEthersSigner): Promise<{ address: string; run: (targets: string[], payloads: string[]) => Promise<void> }> {
+  const bundler = await ethers.deployContract("TimelockController", [0, [attacker.address], [attacker.address], ethers.ZeroAddress], attacker);
+  const run = async (targets: string[], payloads: string[]): Promise<void> => {
+    const values = targets.map(() => 0n);
+    await bundler.connect(attacker).scheduleBatch(targets, values, payloads, ethers.ZeroHash, ethers.ZeroHash, 0n);
+    await bundler.connect(attacker).executeBatch(targets, values, payloads, ethers.ZeroHash, ethers.ZeroHash);
+  };
+  return { address: await bundler.getAddress(), run };
+}
+
+describe("v2 verify-vdr attribution by cause", () => {
+  const GOVERNANCE_ROLE = ethers.id("kanon.v2.GOVERNANCE_ROLE");
+  const PLANTED = "0x9b2b3c4d5e6f40718293a4b5c6d7e8f9";
+
+  it("flags writes bundled into the same tx as a permissionless Kanon execute (audit bundling PoC)", async () => {
+    const s = await deployStack();
+    const bundler = await deployBundler(s.outsider);
+    const g = await s.vdr.info.governance();
+    const roles = { admin: s.params.kanonTimelock, upgrader: s.params.kanonTimelock, config: s.params.kanonTimelock, governance: g.timelock, pauser: s.params.pauser };
+    const uups = async (name: string, args: unknown[]): Promise<string> =>
+      (await upgrades.deployProxy(await ethers.getContractFactory(name), args, { kind: "uups" })).getAddress();
+    const regs = await s.vdr.info.registries();
+    const orgs = await uups("KanonOrgRegistry", [roles, GOVERNANCE_ORG_ID, "Gov"]);
+    const dids = await uups("KanonDidRegistry", [roles, orgs]);
+    const schemas = await uups("KanonSchemaRegistry", [{ ...roles, governance: bundler.address }, orgs]);
+    const credDefs = await uups("KanonCredDefRegistry", [roles, orgs, schemas, dids]);
+    const old = await ethers.getContractAt("KanonRevocationRegistry", regs.revocationRegistry);
+    const revs = await uups("KanonRevocationRegistry", [roles, orgs, dids, credDefs, (await old.dependencies()).hasher, await old.verifierOf(1), 60]);
+    const registries = { orgRegistry: orgs, didRegistry: dids, schemaRegistry: schemas, credDefRegistry: credDefs, revocationRegistry: revs };
+    const info = await uups("KanonVdrInfo", [roles, "nyedu", registries, { governor: g.governor, timelock: g.timelock, membership: g.membership }, "https://gov.example/nyedu"]);
+
+    const sr = (await ethers.getContractAt("KanonSchemaRegistry", schemas)) as unknown as KanonSchemaRegistry;
+    const takeBack = await pass(
+      s.kanon.governor,
+      [schemas, schemas],
+      [sr.interface.encodeFunctionData("grantRole", [GOVERNANCE_ROLE, g.timelock]), sr.interface.encodeFunctionData("revokeRole", [GOVERNANCE_ROLE, bundler.address])],
+      "Take back GOVERNANCE on the nyedu schema registry",
+      s.members.slice(0, 2),
+    );
+    await s.kanon.governor.queue(takeBack.targets, takeBack.values, takeBack.calldatas, takeBack.descriptionHash);
+    await time.increase(VOTING.timelockDelay + 1);
+    const salt = ethers.toBeHex((BigInt(await s.kanon.governor.getAddress()) << 96n) ^ BigInt(takeBack.descriptionHash), 32);
+    const plant = sr.interface.encodeFunctionData("registerGovernedSchema", [PLANTED, "Planted", "1.0", ["a", "b"]]);
+    const execute = s.kanon.timelock.interface.encodeFunctionData("executeBatch", [takeBack.targets, takeBack.values, takeBack.calldatas, ethers.ZeroHash, salt]);
+    await bundler.run([schemas, s.params.kanonTimelock], [plant, execute]);
+    expect((await sr.getSchema(GOVERNANCE_ORG_ID, PLANTED)).status).to.equal(Status.APPROVED);
+
+    const report = await vetVdr({ ...s.params, info });
+    expect(report.registered).to.equal(false);
+    expect(report.problems.some((x) => x.startsWith(`schemaRegistry ${schemas}: changed in tx 0x`) && x.endsWith("outside the proxy constructor and Kanon proposals"))).to.equal(true);
+    expect(report.problems).to.include(`schemaRegistry ${schemas}: the proxy constructor granted GOVERNANCE to ${bundler.address}, expected ${g.timelock}`);
+    expect(report.problems.some((x) => x.startsWith(`schemaRegistry ${schemas}: revoked GOVERNANCE from ${bundler.address} outside the proxy constructor and Kanon proposals`))).to.equal(true);
+  });
+
+  it("passes the same take-back when a Kanon member executes it on its own", async () => {
+    const s = await deployStack();
+    const g = await s.vdr.info.governance();
+    const [, , , , , , stranger] = await ethers.getSigners();
+    const roles = { admin: s.params.kanonTimelock, upgrader: s.params.kanonTimelock, config: s.params.kanonTimelock, governance: g.timelock, pauser: s.params.pauser };
+    const uups = async (name: string, args: unknown[]): Promise<string> =>
+      (await upgrades.deployProxy(await ethers.getContractFactory(name), args, { kind: "uups" })).getAddress();
+    const regs = await s.vdr.info.registries();
+    const orgs = await uups("KanonOrgRegistry", [roles, GOVERNANCE_ORG_ID, "Gov"]);
+    const dids = await uups("KanonDidRegistry", [roles, orgs]);
+    const schemas = await uups("KanonSchemaRegistry", [{ ...roles, governance: stranger.address }, orgs]);
+    const credDefs = await uups("KanonCredDefRegistry", [roles, orgs, schemas, dids]);
+    const old = await ethers.getContractAt("KanonRevocationRegistry", regs.revocationRegistry);
+    const revs = await uups("KanonRevocationRegistry", [roles, orgs, dids, credDefs, (await old.dependencies()).hasher, await old.verifierOf(1), 60]);
+    const registries = { orgRegistry: orgs, didRegistry: dids, schemaRegistry: schemas, credDefRegistry: credDefs, revocationRegistry: revs };
+    const info = await uups("KanonVdrInfo", [roles, "nyedu", registries, { governor: g.governor, timelock: g.timelock, membership: g.membership }, "https://gov.example/nyedu"]);
+    const sr = await ethers.getContractAt("KanonSchemaRegistry", schemas);
+    const calls = [sr.interface.encodeFunctionData("grantRole", [GOVERNANCE_ROLE, g.timelock]), sr.interface.encodeFunctionData("revokeRole", [GOVERNANCE_ROLE, stranger.address])];
+    await proposeAndExecute(s.kanon.governor, [schemas, schemas], [0n, 0n], calls, "Take back GOVERNANCE", s.members.slice(0, 2));
+    expect((await vetVdr({ ...s.params, info })).problems).to.deep.equal([]);
+  });
+
+  it("flags a call a bootstrap proposer schedules in the same tx as a public Governor queue (audit stray PoC)", async () => {
+    const s = await deployStack();
+    const [deployer, m1, m2] = [s.deployer, s.members[0], s.members[1]];
+    const bundler = await deployBundler(s.outsider);
+    const nonce = await deployer.getNonce("pending");
+    const at = {
+      membership: getCreateAddress({ from: deployer.address, nonce }),
+      timelock: getCreateAddress({ from: deployer.address, nonce: nonce + 1 }),
+      governor: getCreateAddress({ from: deployer.address, nonce: nonce + 2 }),
+    };
+    await ethers.deployContract("KanonMembership", ["M", "M", at.timelock, s.members.map((m) => m.address)], deployer);
+    const timelock = await ethers.deployContract("KanonTimelockV2", [60, [at.governor, bundler.address], [ethers.ZeroAddress], ethers.ZeroAddress], deployer);
+    const governor = (await ethers.deployContract("KanonGovernor", ["G", at.membership, at.timelock, 1, 5, 51], deployer)) as unknown as KanonGovernor;
+    expect(await governor.getAddress()).to.equal(at.governor);
+
+    const roles = { admin: s.params.kanonTimelock, upgrader: s.params.kanonTimelock, config: s.params.kanonTimelock, governance: at.timelock, pauser: s.params.pauser };
+    const uups = async (name: string, args: unknown[]): Promise<string> =>
+      (await upgrades.deployProxy(await ethers.getContractFactory(name), args, { kind: "uups" })).getAddress();
+    const regs = await s.vdr.info.registries();
+    const orgs = await uups("KanonOrgRegistry", [roles, GOVERNANCE_ORG_ID, "Gov"]);
+    const dids = await uups("KanonDidRegistry", [roles, orgs]);
+    const schemas = await uups("KanonSchemaRegistry", [roles, orgs]);
+    const credDefs = await uups("KanonCredDefRegistry", [roles, orgs, schemas, dids]);
+    const old = await ethers.getContractAt("KanonRevocationRegistry", regs.revocationRegistry);
+    const revs = await uups("KanonRevocationRegistry", [roles, orgs, dids, credDefs, (await old.dependencies()).hasher, await old.verifierOf(1), 60]);
+    const registries = { orgRegistry: orgs, didRegistry: dids, schemaRegistry: schemas, credDefRegistry: credDefs, revocationRegistry: revs };
+    const info = await uups("KanonVdrInfo", [roles, "nyedu", registries, at, "https://gov.example/nyedu"]);
+
+    const proposer = await timelock.PROPOSER_ROLE();
+    const removal = await pass(governor, [at.timelock], [timelock.interface.encodeFunctionData("revokeRole", [proposer, bundler.address])], "Remove the bootstrap proposer", [m1, m2]);
+    const orgRegistry = await ethers.getContractAt("KanonOrgRegistry", orgs);
+    const bomb = orgRegistry.interface.encodeFunctionData("registerOrg", [uuidV4(), s.outsider.address, "Rogue issuer", ALL_CAPS, Status.APPROVED]);
+    await bundler.run(
+      [at.governor, at.timelock],
+      [
+        governor.interface.encodeFunctionData("queue", [removal.targets, removal.values, removal.calldatas, removal.descriptionHash]),
+        timelock.interface.encodeFunctionData("schedule", [orgs, 0n, bomb, ethers.ZeroHash, ethers.ZeroHash, 60n]),
+      ],
+    );
+    await time.increase(61);
+    await governor.execute(removal.targets, removal.values, removal.calldatas, removal.descriptionHash);
+    expect(await timelock.hasRole(proposer, bundler.address)).to.equal(false);
+
+    const problems = (await vetVdr({ ...s.params, info })).problems;
+    const stray = problems.filter((x) => x.startsWith(`vdrTimelock ${at.timelock}: operation `));
+    expect(stray).to.have.length(1);
+    expect(stray[0]).to.match(new RegExp(`\\(pending, target ${orgs}, selector ${bomb.slice(0, 10)}\\) was scheduled outside the Governor`));
   });
 });

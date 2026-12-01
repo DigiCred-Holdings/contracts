@@ -7,6 +7,9 @@ import {
   GovernancePolicy,
   describeGovernance,
   executedBy,
+  executedUpgrade,
+  fromKanonProposal,
+  kanonEntry,
   pagedLogs,
   roleHolders,
   runsBuild,
@@ -23,7 +26,6 @@ const RESOLVER_FQN = "contracts/v2/resolver/KanonResolverRegistry.sol:KanonResol
 const TIMELOCK_FQN = "contracts/v2/governance/KanonTimelockV2.sol:KanonTimelockV2";
 const PROPOSER_ROLE = id("PROPOSER_ROLE");
 const UPGRADED = id("Upgraded(address)");
-const CALL_EXECUTED = id("CallExecuted(bytes32,uint256,address,uint256,bytes)");
 
 const RESOLVER_ROLES = {
   DEFAULT_ADMIN: ZeroHash,
@@ -71,7 +73,8 @@ export async function vetKanon(p: KanonVetParams): Promise<KanonReport> {
     }
   }
 
-  const resolverProxy = await vetProxy("resolver", p.resolver, RESOLVER_FQN, timelock);
+  const entry = await kanonEntry(timelock);
+  const resolverProxy = await vetProxy("resolver", p.resolver, RESOLVER_FQN, entry);
   problems.push(...resolverProxy.problems);
   const holders = await roleHolders(p.resolver);
   const want: Record<keyof typeof RESOLVER_ROLES, string> = {
@@ -89,14 +92,15 @@ export async function vetKanon(p: KanonVetParams): Promise<KanonReport> {
   const expected = new Map(
     (Object.entries(RESOLVER_ROLES) as [keyof typeof RESOLVER_ROLES, string][]).map(([role, roleId]) => [roleId, { name: role, holder: want[role] }]),
   );
-  problems.push(...(await vetRoleHistory("resolver", p.resolver, expected, timelock)));
+  problems.push(...(await vetRoleHistory("resolver", p.resolver, expected, entry)));
 
   const vdrs: string[] = [];
   const resolver = await ethers.getContractAt("KanonResolverRegistry", p.resolver);
   for (const log of await pagedLogs(p.resolver, [resolver.interface.getEvent("VdrRegistered").topicHash])) {
     const { name, info } = resolver.interface.parseLog(log)!.args;
     const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
-    if (executedBy(receipt, timelock, p.resolver)) vdrs.push(`resolver ${p.resolver}: registered VDR ${name} at ${info} by a Kanon proposal in tx ${log.transactionHash}`);
+    const byKanon = executedBy(receipt, timelock, p.resolver) && (await fromKanonProposal(log.transactionHash, entry));
+    if (byKanon) vdrs.push(`resolver ${p.resolver}: registered VDR ${name} at ${info} by a Kanon proposal in tx ${log.transactionHash}`);
     else problems.push(`resolver ${p.resolver}: registered VDR ${name} at ${info} outside a Kanon proposal in tx ${log.transactionHash}`);
   }
 
@@ -107,7 +111,10 @@ export async function vetKanon(p: KanonVetParams): Promise<KanonReport> {
       const impl = getAddress(ethers.dataSlice(log.topics[1], 12));
       allowlistImplementations.push(impl);
       const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
-      const byKanon = receipt?.logs.some((l) => getAddress(l.address) === timelock && l.topics[0] === CALL_EXECUTED);
+      const byKanon =
+        receipt !== null &&
+        executedUpgrade(receipt, timelock, DEPLOY_ALLOWLIST_ADDRESS, impl) &&
+        (await fromKanonProposal(log.transactionHash, entry));
       if (!byKanon) problems.push(`allowlist ${DEPLOY_ALLOWLIST_ADDRESS}: upgraded to ${impl} outside a Kanon proposal in tx ${log.transactionHash}`);
     }
   } else if (p.requireAllowlist ?? true) {

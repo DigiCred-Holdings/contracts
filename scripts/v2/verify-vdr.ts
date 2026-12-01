@@ -1,7 +1,7 @@
 import hre, { ethers } from "hardhat";
 import { readFileSync } from "fs";
 import { join } from "path";
-import { getAddress, id, Log, TransactionReceipt, ZeroAddress, ZeroHash } from "ethers";
+import { AbiCoder, getAddress, id, keccak256, Log, toBeHex, TransactionReceipt, ZeroAddress, ZeroHash } from "ethers";
 import { DEFAULT_GRACE_SECONDS } from "./deploy";
 import { KanonRevocationRegistry } from "../../typechain-types";
 import { chainKind, requireVerifierAllowed } from "./lib";
@@ -170,6 +170,44 @@ export function executedBy(receipt: TransactionReceipt | null, timelock: string,
   );
 }
 
+/** Where a Kanon proposal's calls start: the Kanon timelock, or a Governor on the audited build that proposes to it. */
+export interface KanonEntry {
+  timelock: string;
+  governors: Set<string>;
+}
+
+export async function kanonEntry(kanonTimelock: string): Promise<KanonEntry> {
+  const timelock = getAddress(kanonTimelock);
+  const governors = new Set<string>();
+  for (const holder of (await roleHolders(timelock)).get(TIMELOCK_ROLES.PROPOSER) ?? new Set<string>()) {
+    if (!(await runsBuild(holder, GOVERNOR_FQN))) continue;
+    const bound = await (await ethers.getContractAt("KanonGovernor", holder)).timelock().catch(() => ZeroAddress);
+    if (getAddress(bound) === timelock) governors.add(holder);
+  }
+  return { timelock, governors };
+}
+
+const ENTRY_CALLS = new ethers.Interface([
+  "function execute(address target, uint256 value, bytes payload, bytes32 predecessor, bytes32 salt)",
+  "function executeBatch(address[] targets, uint256[] values, bytes[] payloads, bytes32 predecessor, bytes32 salt)",
+]);
+const TIMELOCK_EXECUTE = [ENTRY_CALLS.getFunction("execute")!.selector, ENTRY_CALLS.getFunction("executeBatch")!.selector];
+const GOVERNOR_EXECUTE = id("execute(address[],uint256[],bytes[],bytes32)").slice(0, 10);
+
+/**
+ * A Kanon log in the receipt doesn't prove the rest of the tx was Kanon's: the timelock's execute and the Governor's
+ * queue and execute are public, so a contract can bundle them with its own writes. Only a tx whose top-level call is
+ * execute on the Kanon timelock or a Kanon Governor ran nothing but a Kanon proposal.
+ */
+export async function fromKanonProposal(hash: string, entry: KanonEntry): Promise<boolean> {
+  const tx = await ethers.provider.getTransaction(hash);
+  if (tx?.to == null) return false;
+  const to = getAddress(tx.to);
+  const selector = tx.data.slice(0, 10).toLowerCase();
+  if (to === entry.timelock) return TIMELOCK_EXECUTE.includes(selector);
+  return entry.governors.has(to) && selector === GOVERNOR_EXECUTE;
+}
+
 export interface ExpectedRole {
   name: string;
   holder: string;
@@ -184,7 +222,7 @@ export async function vetRoleHistory(
   label: string,
   address: string,
   expected: Map<string, ExpectedRole>,
-  kanonTimelock: string,
+  entry: KanonEntry,
 ): Promise<string[]> {
   const problems: string[] = [];
   const events: { granted: boolean; role: string; account: string; ctor: boolean; kanon: boolean }[] = [];
@@ -197,7 +235,7 @@ export async function vetRoleHistory(
       role: parsed.args.role as string,
       account: getAddress(parsed.args.account as string),
       ctor: fromConstructor(receipt, address),
-      kanon: executedBy(receipt, kanonTimelock, address),
+      kanon: getAddress(parsed.args.sender as string) === entry.timelock && (await fromKanonProposal(log.transactionHash, entry)),
     };
     events.push(event);
     const role = expected.get(event.role)?.name ?? event.role;
@@ -229,13 +267,13 @@ export interface ProxyReport {
   upgrades: string[];
 }
 
-function executedByKanon(receipt: TransactionReceipt, kanonTimelock: string, proxy: string, implementation: string): boolean {
+export function executedUpgrade(receipt: TransactionReceipt, kanonTimelock: string, proxy: string, implementation: string): boolean {
   return receipt.logs.some((log) => {
-    if (getAddress(log.address) !== kanonTimelock || log.topics[0] !== CALL_EXECUTED) return false;
+    if (getAddress(log.address) !== getAddress(kanonTimelock) || log.topics[0] !== CALL_EXECUTED) return false;
     const { target, data } = KANON_CALLS.parseLog(log)!.args;
-    if (getAddress(target as string) !== proxy) return false;
+    if (getAddress(target as string) !== getAddress(proxy)) return false;
     const call = KANON_CALLS.parseTransaction({ data: data as string });
-    return call?.name === "upgradeToAndCall" && getAddress(call.args.newImplementation as string) === implementation;
+    return call?.name === "upgradeToAndCall" && getAddress(call.args.newImplementation as string) === getAddress(implementation);
   });
 }
 
@@ -245,7 +283,7 @@ function executedByKanon(receipt: TransactionReceipt, kanonTimelock: string, pro
  * hands over, so the first Upgraded must come from the proxy constructor. Every later one must be an upgradeToAndCall
  * of that proxy executed by the Kanon timelock, and the last one must name the current implementation.
  */
-export async function vetProxy(label: string, address: string, fqn: string, kanonTimelock: string): Promise<ProxyReport> {
+export async function vetProxy(label: string, address: string, fqn: string, entry: KanonEntry): Promise<ProxyReport> {
   const code = await ethers.provider.getCode(address);
   if (code === "0x") return { problems: [`${label} ${address}: no code, not an ERC-1967 proxy`], upgrades: [] };
   const problems: string[] = [];
@@ -255,7 +293,6 @@ export async function vetProxy(label: string, address: string, fqn: string, kano
   if (!(await runsBuild(impl, fqn))) problems.push(`${label} ${address}: implementation ${impl} is not the audited ${fqn} build`);
 
   const proxy = getAddress(address);
-  const timelock = getAddress(kanonTimelock);
   const upgrades: string[] = [];
   const logs = await pagedLogs(address, [UPGRADED]);
   const named = logs.map((l) => getAddress(ethers.dataSlice(l.topics[1], 12)));
@@ -266,7 +303,7 @@ export async function vetProxy(label: string, address: string, fqn: string, kano
       if (receipt?.contractAddress == null || getAddress(receipt.contractAddress) !== proxy) {
         problems.push(`${label} ${address}: first Upgraded to ${named[0]} is not from the proxy constructor, tx ${tx}`);
       }
-    } else if (receipt !== null && executedByKanon(receipt, timelock, proxy, named[i])) {
+    } else if (receipt !== null && executedUpgrade(receipt, entry.timelock, proxy, named[i]) && (await fromKanonProposal(tx, entry))) {
       upgrades.push(`${label} ${address}: upgraded to ${named[i]} by a Kanon proposal in tx ${tx}`);
     } else {
       problems.push(`${label} ${address}: upgraded to ${named[i]} outside a Kanon proposal in tx ${tx}`);
@@ -290,12 +327,33 @@ const TIMELOCK_EVENTS = new ethers.Interface([
 const PROPOSAL_QUEUED = id("ProposalQueued(uint256,uint256)");
 
 /**
- * Every operation the timelock ever scheduled must come from a Governor queue. One scheduled any other way (by a
- * bootstrap PROPOSER that was revoked later) survives the role cleanup and anyone can execute it when it is ready.
+ * The timelock operation id the Governor schedules for each proposal it ever created, as GovernorTimelockControl
+ * computes it: hashOperationBatch with no predecessor and salt bytes20(governor) ^ descriptionHash.
+ */
+async function proposalOperations(governor: string): Promise<Map<bigint, string>> {
+  const iface = (await ethers.getContractAt("KanonGovernor", governor)).interface;
+  const ids = new Map<bigint, string>();
+  const salt = (descriptionHash: string): string => toBeHex((BigInt(getAddress(governor)) << 96n) ^ BigInt(descriptionHash), 32);
+  for (const log of await pagedLogs(governor, [iface.getEvent("ProposalCreated").topicHash])) {
+    const { proposalId, targets, values, calldatas, description } = iface.parseLog(log)!.args.toObject();
+    const encoded = AbiCoder.defaultAbiCoder().encode(
+      ["address[]", "uint256[]", "bytes[]", "bytes32", "bytes32"],
+      [targets, values, calldatas, ZeroHash, salt(id(description as string))],
+    );
+    ids.set(proposalId as bigint, keccak256(encoded));
+  }
+  return ids;
+}
+
+/**
+ * Every operation the timelock ever scheduled must be the operation of a proposal the Governor queued in that tx.
+ * One scheduled any other way (by a bootstrap PROPOSER that was revoked later, even in the same tx as a public
+ * Governor queue) survives the role cleanup and anyone can execute it when it is ready.
  */
 export async function strayOperations(timelock: string, governor: string, label: string): Promise<string[]> {
   const problems: string[] = [];
   const contract = await ethers.getContractAt("KanonTimelockV2", timelock);
+  const operations = await proposalOperations(governor);
   const seen = new Set<string>();
   for (const log of await pagedLogs(timelock, [TIMELOCK_EVENTS.getEvent("CallScheduled")!.topicHash])) {
     const parsed = TIMELOCK_EVENTS.parseLog(log)!;
@@ -303,8 +361,10 @@ export async function strayOperations(timelock: string, governor: string, label:
     if (seen.has(opId)) continue;
     seen.add(opId);
     const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
-    const queued = receipt?.logs.some((l) => getAddress(l.address) === getAddress(governor) && l.topics[0] === PROPOSAL_QUEUED);
-    if (queued) continue;
+    const queued = (receipt?.logs ?? [])
+      .filter((l) => getAddress(l.address) === getAddress(governor) && l.topics[0] === PROPOSAL_QUEUED)
+      .map((l) => operations.get(BigInt(ethers.dataSlice(l.data, 0, 32))));
+    if (queued.includes(opId)) continue;
     const state = (await contract.isOperationDone(opId)) ? "executed" : (await contract.isOperationPending(opId)) ? "pending" : "cancelled";
     const data = parsed.args.data as string;
     problems.push(
@@ -329,6 +389,7 @@ export async function vetVdr(p: VetParams): Promise<VdrReport> {
   const info = await ethers.getContractAt("KanonVdrInfo", p.info);
   const regs = await info.registries();
   const governance = await info.governance();
+  const entry = await kanonEntry(p.kanonTimelock);
   const want: Record<RoleName, string> = {
     DEFAULT_ADMIN: getAddress(p.kanonTimelock),
     UPGRADER: getAddress(p.kanonTimelock),
@@ -348,7 +409,7 @@ export async function vetVdr(p: VetParams): Promise<VdrReport> {
   let audited = true;
   for (const [label, fqn] of Object.entries(CONTRACTS) as [keyof typeof CONTRACTS, string][]) {
     const address = targets[label];
-    const proxy = await vetProxy(label, address, fqn, p.kanonTimelock);
+    const proxy = await vetProxy(label, address, fqn, entry);
     problems.push(...proxy.problems);
     upgrades.push(...proxy.upgrades);
     const impl = await implementationOf(address);
@@ -362,7 +423,7 @@ export async function vetVdr(p: VetParams): Promise<VdrReport> {
       }
     }
     const expected = new Map(ROLE_NAMES.map((role) => [ROLE_IDS[role], { name: role, holder: want[role] }]));
-    problems.push(...(await vetRoleHistory(label, address, expected, p.kanonTimelock)));
+    problems.push(...(await vetRoleHistory(label, address, expected, entry)));
   }
 
   // the dependency getters only exist on the audited build
@@ -380,7 +441,7 @@ export async function vetVdr(p: VetParams): Promise<VdrReport> {
   const g = { governor: governance.governor, timelock: governance.timelock, membership: governance.membership };
   problems.push(...(await vetOverlap(p.resolver, name, p.info, { ...targets, ...g })));
   const registered = await isRegistered(p.resolver, name, p.info);
-  if (!registered && audited) problems.push(...(await vetFresh(targets, p.kanonTimelock, governance.timelock)));
+  if (!registered && audited) problems.push(...(await vetFresh(targets, entry, governance.timelock)));
   return { problems, upgrades, registered };
 }
 
@@ -400,7 +461,7 @@ const FRESH_EVENTS = new ethers.Interface([
  * state is left from a bootstrap that held a role for a while: one org (the governance org, administered by the VDR
  * timelock), no DIDs, schemas, cred defs or revocation registries, the constructor's verifier only, nothing paused.
  */
-async function vetFresh(targets: Record<keyof typeof CONTRACTS, string>, kanonTimelock: string, vdrTimelock: string): Promise<string[]> {
+async function vetFresh(targets: Record<keyof typeof CONTRACTS, string>, entry: KanonEntry, vdrTimelock: string): Promise<string[]> {
   const problems: string[] = [];
   for (const [label, address] of Object.entries(targets)) {
     const seen = new Set<string>();
@@ -408,7 +469,8 @@ async function vetFresh(targets: Record<keyof typeof CONTRACTS, string>, kanonTi
       if (seen.has(log.transactionHash)) continue;
       seen.add(log.transactionHash);
       const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
-      if (fromConstructor(receipt, address) || executedBy(receipt, kanonTimelock, address)) continue;
+      if (fromConstructor(receipt, address)) continue;
+      if (executedBy(receipt, entry.timelock, address) && (await fromKanonProposal(log.transactionHash, entry))) continue;
       problems.push(`${label} ${address}: changed in tx ${log.transactionHash} before the VDR is registered, outside the proxy constructor and Kanon proposals`);
     }
     if (await (await ethers.getContractAt("KanonRegistryBase", address)).paused()) problems.push(`${label} ${address}: paused`);

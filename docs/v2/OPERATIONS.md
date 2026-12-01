@@ -17,11 +17,11 @@ Every change below is a governance proposal. Kanon proposals go through the Kano
 
 ## 2. Monitoring
 
-Watch these events on every v2 contract and alert when the emitting transaction did not come from the expected timelock executing a queued proposal (a `CallExecuted` log from that timelock in the same receipt):
+Watch these events on every v2 contract and alert unless the emitting transaction ran nothing but a queued proposal of the expected governance: the transaction's own `to` and selector are `execute` or `executeBatch` on that timelock, or `execute` on its Governor, and a `CallExecuted` of that timelock targets the emitting contract. For `RoleGranted` and `RoleRevoked` the indexed `sender` must also be that timelock. A `CallExecuted` or `ProposalQueued` somewhere in the receipt proves nothing: the timelock's `execute` and the Governor's `queue` and `execute` are public, so any contract can wrap them with its own writes in one transaction. A legitimate execute sent through a contract wallet fails this rule too, so members send `execute` from an account.
 
 - `RoleGranted`, `RoleRevoked` (every registry, info, resolver and both kinds of timelock)
 - `Upgraded` (every proxy, including the allowlist at `0x...8888`)
-- `CallScheduled` on a timelock without a `ProposalQueued` from its Governor in the same receipt. This is always an incident: it is how a leftover proposer plants a call that anyone can execute later.
+- `CallScheduled` on a timelock whose id is not the operation of a proposal its Governor queued in the same transaction: `hashOperationBatch(targets, values, calldatas, 0, bytes20(governor) ^ descriptionHash)` from that proposal's `ProposalCreated`, for each `ProposalQueued` in the receipt. This is always an incident: it is how a leftover proposer plants a call that anyone can execute later, also inside the same transaction as a public `queue`.
 - `VerifierSet`, `ActiveCircuitSet`, `GraceSecondsSet`, `RegistriesSet`, `GovernanceSet`
 - `DeployerAdded`, `DeployerRemoved`, `OwnershipTransferred` on the allowlist, `OwnershipTransferStarted` and `OwnershipTransferred` on a membership
 - `VdrRegistered`, `VdrActiveSet` on the resolver

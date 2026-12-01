@@ -1,9 +1,9 @@
 import { expect } from "chai";
 import { ethers, upgrades } from "hardhat";
-import { SnapshotRestorer, takeSnapshot } from "@nomicfoundation/hardhat-network-helpers";
+import { SnapshotRestorer, mine, takeSnapshot, time } from "@nomicfoundation/hardhat-network-helpers";
 import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
 import { KanonDeployment, deployKanon, deployVdr, registerVdrViaKanon } from "../../scripts/v2/deploy";
-import { DEPLOY_ALLOWLIST_ADDRESS, proposeAndExecute } from "../../scripts/v2/lib";
+import { DEPLOY_ALLOWLIST_ADDRESS, proposeAndExecute, withProposer } from "../../scripts/v2/lib";
 import { buildAllowlistProposal } from "../../scripts/v2/propose-deployers";
 import { KanonVetParams, vetKanon } from "../../scripts/v2/verify-kanon";
 import { predeploy } from "./platformHelpers";
@@ -144,6 +144,61 @@ describe("v2 verify-kanon", () => {
     expect(report.problems.some((x) => new RegExp(`^resolver ${address}: registered VDR wyedu at .* outside a Kanon proposal in tx 0x`).test(x))).to.equal(true);
     expect(report.problems).to.include(`resolver ${address}: the proxy constructor granted REGISTRAR to ${d}, expected ${r.params.kanonTimelock}`);
     expect(report.problems.some((x) => x.startsWith(`resolver ${address}: revoked REGISTRAR from ${d} outside the proxy constructor and Kanon proposals`))).to.equal(true);
+  });
+
+  it("flags a registration bundled into the same tx as a permissionless Kanon execute", async () => {
+    const r = await deployRoot();
+    const t = r.params.kanonTimelock;
+    const attacker = r.outsider;
+    const bundler = await ethers.deployContract("TimelockController", [0, [attacker.address], [attacker.address], ethers.ZeroAddress], attacker);
+    const b = await bundler.getAddress();
+    const resolverAddress = await (
+      await upgrades.deployProxy(await ethers.getContractFactory("KanonResolverRegistry"), [t, b, t, r.params.pauser], { kind: "uups" })
+    ).getAddress();
+    const resolver = await ethers.getContractAt("KanonResolverRegistry", resolverAddress);
+    const vdr = await deployVdr({
+      ...KANON_TIMING,
+      quorumPercent: 51,
+      kanon: r.kanon,
+      name: "wyedu",
+      governanceOrgId: "0x3f2504e04f8941d39a0c0305e82c3301",
+      governanceOrgName: "Wyoming Education Governance",
+      endpoint: "https://governance.wyedu.example",
+      members: r.members.map((m) => m.address),
+      pauser: r.params.pauser,
+      verifier: await (await deployMockVerifier()).getAddress(),
+    });
+
+    const registrar = await resolver.REGISTRAR_ROLE();
+    const targets = [resolverAddress, resolverAddress];
+    const values = [0n, 0n];
+    const calldatas = [
+      resolver.interface.encodeFunctionData("grantRole", [registrar, t]),
+      resolver.interface.encodeFunctionData("revokeRole", [registrar, b]),
+    ];
+    const description = withProposer("Take back REGISTRAR", r.members[0].address);
+    const descriptionHash = ethers.id(description);
+    const governor = r.kanon.governor;
+    await governor.connect(r.members[0]).propose(targets, values, calldatas, description);
+    const proposalId = await governor.hashProposal(targets, values, calldatas, descriptionHash);
+    await mine(KANON_TIMING.votingDelay + 1);
+    for (const m of r.members.slice(0, 2)) await governor.connect(m).castVote(proposalId, 1);
+    await mine(KANON_TIMING.votingPeriod + 1);
+    await governor.queue(targets, values, calldatas, descriptionHash);
+    await time.increase(KANON_TIMING.timelockDelay + 1);
+
+    const salt = ethers.toBeHex((BigInt(await governor.getAddress()) << 96n) ^ BigInt(descriptionHash), 32);
+    const register = resolver.interface.encodeFunctionData("registerVdr", ["wyedu", await vdr.info.getAddress(), ""]);
+    const execute = r.kanon.timelock.interface.encodeFunctionData("executeBatch", [targets, values, calldatas, ethers.ZeroHash, salt]);
+    const bt = [resolverAddress, t];
+    await bundler.connect(attacker).scheduleBatch(bt, [0n, 0n], [register, execute], ethers.ZeroHash, ethers.ZeroHash, 0n);
+    await bundler.connect(attacker).executeBatch(bt, [0n, 0n], [register, execute], ethers.ZeroHash, ethers.ZeroHash);
+    expect(await resolver.exists("wyedu")).to.equal(true);
+
+    const report = await vetKanon({ ...r.params, resolver: resolverAddress });
+    expect(report.vdrs).to.deep.equal([]);
+    expect(report.problems.some((x) => new RegExp(`^resolver ${resolverAddress}: registered VDR wyedu at .* outside a Kanon proposal in tx 0x`).test(x))).to.equal(true);
+    expect(report.problems).to.include(`resolver ${resolverAddress}: the proxy constructor granted REGISTRAR to ${b}, expected ${t}`);
   });
 
   it("checks the allowlist owner and that every allowlist upgrade came from a Kanon proposal", async () => {
