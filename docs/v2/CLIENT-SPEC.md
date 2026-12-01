@@ -31,6 +31,7 @@ Binding behaviour for every v2 client: the sdk (`@ajna-inc/kanon-sdk/v2`), credo
     - `Bls12381G2Key2020`: `publicKeyMultibase` = `z` + base58btc(0xeb 0x01 + 96 byte key).
     - `JsonWebKey2020`: `publicKeyJwk` = JSON.parse(utf8(publicKey)). Writers store only the public members (`kty`, `crv`, `x`, `y`, `n`, `e`, plus `kid`, `alg`, `use`, `key_ops`) and refuse a JWK that has `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth` or `k`, because the document is public forever.
     - `Multikey`: `publicKeyMultibase` = utf8(publicKey) as stored.
+    - The contract caps a `JsonWebKey2020` or `Multikey` `publicKey` at 4096 bytes, enough for an ML-DSA-87 key in either encoding. A document holds at most 16 verification methods and 16 services, and the largest one fits one transaction (about 58M gas).
   - Relationship arrays reference `<did>#<fragment>`.
   - `service[i]`: `id` `<did>#<fragment>`, `type` serviceType, `serviceEndpoint` endpoint.
 - `didDocumentMetadata`:

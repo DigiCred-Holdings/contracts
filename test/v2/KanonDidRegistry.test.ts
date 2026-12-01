@@ -16,6 +16,7 @@ import {
   expectUpgradeOnlyByUpgrader,
   fragment,
   registerOrg,
+  skipUnderCoverage,
   slotOffset,
   storageAt,
   unpause,
@@ -150,7 +151,7 @@ describe("KanonDidRegistry", function () {
       else await expect(tx).to.be.revertedWithCustomError(reg.dids, error);
     }
 
-    it("verification methods: 1..16, non-zero unique ids, key present and at most 1024 bytes", async function () {
+    it("verification methods: 1..16, non-zero unique ids, key present and at most 4096 bytes", async function () {
       await expectInvalid({ ...validDoc(), verificationMethods: [], authentication: [], assertionMethod: [], keyAgreement: [] }, "EmptyVerificationMethods");
       const seventeen = Array.from({ length: 17 }, (_, i) => vm(`k${i}`));
       await expectInvalid({ ...validDoc(), verificationMethods: seventeen }, "TooManyEntries");
@@ -159,12 +160,12 @@ describe("KanonDidRegistry", function () {
       for (const vmType of Object.values(VmType)) {
         await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2", 0, vmType)] }, "EmptyField");
       }
-      await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2", 1025, VmType.Multikey)] }, "FieldTooLarge");
-      await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2", 1025, VmType.JsonWebKey)] }, "FieldTooLarge");
+      await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2", 4097, VmType.Multikey)] }, "FieldTooLarge");
+      await expectInvalid({ ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2", 4097, VmType.JsonWebKey)] }, "FieldTooLarge");
 
       const sixteen = Array.from({ length: 16 }, (_, i) => vm(i === 0 ? "key-1" : i === 1 ? "key-2" : `k${i}`));
-      sixteen[2] = vm("k2", 1024, VmType.Multikey);
-      sixteen[3] = vm("k3", 1024, VmType.JsonWebKey);
+      sixteen[2] = vm("k2", 4096, VmType.Multikey);
+      sixteen[3] = vm("k3", 4096, VmType.JsonWebKey);
       await reg.dids.connect(admin).registerDid(orgId, { ...validDoc(), verificationMethods: sixteen });
     });
 
@@ -279,6 +280,56 @@ describe("KanonDidRegistry", function () {
       expect(rec.doc.verificationMethods[0].id).to.equal(fragment("key-9"));
       expect(rec.doc.assertionMethod.length).to.equal(0);
       expect(rec.doc.services.length).to.equal(0);
+    });
+
+    it("rotates to ML-DSA-87, ML-DSA-65 and ML-KEM-768 keys as Multikey and JsonWebKey", async function () {
+      const { dids } = reg;
+      const multikey = (name: string, keyBytes: number): IKanonDidRegistry.VerificationMethodStruct => ({
+        id: fragment(name),
+        vmType: VmType.Multikey,
+        publicKey: ethers.hexlify(ethers.toUtf8Bytes("z" + ethers.encodeBase58(ethers.concat(["0x1212", ethers.randomBytes(keyBytes)])))),
+      });
+      const jwk = (name: string, keyBytes: number): IKanonDidRegistry.VerificationMethodStruct => ({
+        id: fragment(name),
+        vmType: VmType.JsonWebKey,
+        publicKey: ethers.hexlify(ethers.toUtf8Bytes(JSON.stringify({ kty: "AKP", alg: "ML-DSA-87", pub: ethers.encodeBase64(ethers.randomBytes(keyBytes)) }))),
+      });
+      const keys = [multikey("mldsa87", 2592), jwk("mldsa87-jwk", 2592), multikey("mldsa65", 1952), multikey("mlkem768", 1184)];
+      for (const k of keys) expect(ethers.getBytes(k.publicKey).length).to.be.greaterThan(1024).and.at.most(4096);
+      const doc: Doc = {
+        verificationMethods: keys,
+        authentication: [fragment("mldsa87")],
+        assertionMethod: [fragment("mldsa65")],
+        keyAgreement: [fragment("mlkem768")],
+        capabilityInvocation: [],
+        capabilityDelegation: [],
+        services: [],
+      };
+      await dids.connect(admin).updateDid(orgId, doc);
+      expect((await dids.getDid(orgId)).doc.verificationMethods.map((m) => m.publicKey)).to.deep.equal(keys.map((k) => k.publicKey));
+    });
+
+    it("rotating to a largest document, then to another, each fits the 80M gas budget", async function () {
+      skipUnderCoverage(this);
+      const { dids } = reg;
+      const big = (seed: string): Doc => {
+        const vms = Array.from({ length: 16 }, (_, i) => vm(`${seed}${i}`, 4096, VmType.Multikey));
+        const ids = vms.map((m) => m.id);
+        return {
+          verificationMethods: vms,
+          authentication: ids,
+          assertionMethod: ids,
+          keyAgreement: ids,
+          capabilityInvocation: ids,
+          capabilityDelegation: ids,
+          services: Array.from({ length: 16 }, (_, i) => svc(`${seed}s${i}`, "t".repeat(64), "e".repeat(512))),
+        };
+      };
+      const first = await (await dids.connect(admin).updateDid(orgId, big("a"), { gasLimit: 100_000_000n })).wait();
+      const second = await (await dids.connect(admin).updateDid(orgId, big("b"), { gasLimit: 100_000_000n })).wait();
+      for (const r of [first, second]) expect(r!.gasUsed).to.be.lessThan(80_000_000n);
+      if (process.env.KANON_GAS_LOG) console.log(`      rotate to largest: ${first!.gasUsed}, largest to largest: ${second!.gasUsed}`);
+      expect((await dids.getDid(orgId)).doc.verificationMethods[15].id).to.equal(fragment("b15"));
     });
 
     it("is org admin only", async function () {

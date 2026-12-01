@@ -18,7 +18,8 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
     bytes32 private constant STORAGE_SLOT = 0x19f1caba4fb405c99cf28ac98695af6a6db8e13e2373ab361ce68179cba3d000;
 
     uint256 private constant MAX_ENTRIES = 16;
-    uint256 private constant MAX_PUBLIC_KEY = 1024;
+    // an ML-DSA-87 key as a base58btc Multikey or a base64url JWK, with room to spare
+    uint256 private constant MAX_PUBLIC_KEY = 4096;
     uint256 private constant MAX_SERVICE_TYPE = 64;
     uint256 private constant MAX_ENDPOINT = 512;
 
