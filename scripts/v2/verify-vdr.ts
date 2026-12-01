@@ -38,7 +38,7 @@ const CONTRACTS = {
 
 const GOVERNOR_FQN = "contracts/v2/governance/KanonGovernor.sol:KanonGovernor";
 const MEMBERSHIP_FQN = "contracts/v2/governance/KanonMembership.sol:KanonMembership";
-const TIMELOCK_FQN = "contracts/governance/KanonTimelock.sol:KanonTimelock";
+const TIMELOCK_FQN = "contracts/v2/governance/KanonTimelockV2.sol:KanonTimelockV2";
 const HASHER_FQN = "poseidon-solidity/PoseidonT4.sol:PoseidonT4";
 const VERIFIER_FQN = "contracts/v2/verifiers/KanonNrVerifierV2.sol:KanonNrVerifierV2";
 const MIN_MEMBERS = 3n;
@@ -295,7 +295,7 @@ const PROPOSAL_QUEUED = id("ProposalQueued(uint256,uint256)");
  */
 export async function strayOperations(timelock: string, governor: string, label: string): Promise<string[]> {
   const problems: string[] = [];
-  const contract = await ethers.getContractAt("KanonTimelock", timelock);
+  const contract = await ethers.getContractAt("KanonTimelockV2", timelock);
   const seen = new Set<string>();
   for (const log of await pagedLogs(timelock, [TIMELOCK_EVENTS.getEvent("CallScheduled")!.topicHash])) {
     const parsed = TIMELOCK_EVENTS.parseLog(log)!;
@@ -541,7 +541,7 @@ export async function vetGovernance(g: Governance, prefix: string, policy: Gover
         problems.push(`${prefix}Timelock ${timelock}: ${role} held by [${got.join(", ")}], expected [${want[role].join(", ")}]`);
       }
     }
-    const minDelay = await (await ethers.getContractAt("KanonTimelock", timelock)).getMinDelay();
+    const minDelay = await (await ethers.getContractAt("KanonTimelockV2", timelock)).getMinDelay();
     if (minDelay < policy.minTimelockDelay || minDelay > policy.maxTimelockDelay) {
       problems.push(
         `${prefix}Timelock ${timelock}: getMinDelay() is ${minDelay}, policy allows ${policy.minTimelockDelay} to ${policy.maxTimelockDelay}`,
@@ -616,7 +616,7 @@ export async function membersOf(membership: string): Promise<string[]> {
 
 export async function describeGovernance(g: Governance, prefix: string): Promise<string[]> {
   const governor = await ethers.getContractAt("KanonGovernor", g.governor);
-  const timelock = await ethers.getContractAt("KanonTimelock", g.timelock);
+  const timelock = await ethers.getContractAt("KanonTimelockV2", g.timelock);
   const read = async <T>(f: () => Promise<T>): Promise<string> => f().then(String, () => "unreadable");
   return [
     `${prefix} members: ${(await membersOf(g.membership)).join(", ")}`,

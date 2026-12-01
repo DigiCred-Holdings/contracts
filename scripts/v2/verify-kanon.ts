@@ -20,7 +20,7 @@ import {
 // the timelock address verify-vdr takes as input.
 
 const RESOLVER_FQN = "contracts/v2/resolver/KanonResolverRegistry.sol:KanonResolverRegistry";
-const TIMELOCK_FQN = "contracts/governance/KanonTimelock.sol:KanonTimelock";
+const TIMELOCK_FQN = "contracts/v2/governance/KanonTimelockV2.sol:KanonTimelockV2";
 const PROPOSER_ROLE = id("PROPOSER_ROLE");
 const UPGRADED = id("Upgraded(address)");
 const CALL_EXECUTED = id("CallExecuted(bytes32,uint256,address,uint256,bytes)");

@@ -231,7 +231,7 @@ describe("v2 KanonDeployAllowlist", function () {
   });
 
   it("propose-deployers names what a contract owner is", async function () {
-    const timelock = await ethers.deployContract("KanonTimelock", [60, [signers[1].address], [ethers.ZeroAddress], ethers.ZeroAddress]);
+    const timelock = await ethers.deployContract("KanonTimelockV2", [60, [signers[1].address], [ethers.ZeroAddress], ethers.ZeroAddress]);
     const toTimelock = await buildAllowlistProposal("transfer-owner", [await timelock.getAddress()]);
     expect(toTimelock.description).to.equal(`Transfer deploy allowlist ownership to ${await timelock.getAddress()} (a timelock with a 60 s delay)`);
     const other = await (await ethers.deployContract("KanonDeployAllowlist")).getAddress();

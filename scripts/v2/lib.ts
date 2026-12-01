@@ -1,7 +1,7 @@
 import { ethers, network } from "hardhat";
 import { mine, time } from "@nomicfoundation/hardhat-network-helpers";
 import { BytesLike, Provider, Signer, ZeroAddress, getAddress, getCreateAddress } from "ethers";
-import { KanonGovernor, KanonMembership, KanonTimelock } from "../../typechain-types";
+import { KanonGovernor, KanonMembership, KanonTimelockV2 } from "../../typechain-types";
 
 // Chains where a verifier with IS_DEV() == true may be deployed. Never add 55055 or the production chain.
 // KanonRevocationRegistry._devChain holds the same list on chain.
@@ -61,7 +61,7 @@ export interface GovernanceParams extends VotingParams {
 
 export interface GovernanceDeployment {
   membership: KanonMembership;
-  timelock: KanonTimelock;
+  timelock: KanonTimelockV2;
   governor: KanonGovernor;
 }
 
@@ -88,7 +88,7 @@ export async function deployGovernance(p: GovernanceParams): Promise<GovernanceD
     p.members,
   ]);
   await membership.waitForDeployment();
-  const timelock = await ethers.deployContract("KanonTimelock", [
+  const timelock = await ethers.deployContract("KanonTimelockV2", [
     p.timelockDelay,
     [predicted.governor],
     [ZeroAddress],
@@ -118,7 +118,7 @@ export async function deployGovernance(p: GovernanceParams): Promise<GovernanceD
 
   return {
     membership: membership as unknown as KanonMembership,
-    timelock: timelock as unknown as KanonTimelock,
+    timelock: timelock as unknown as KanonTimelockV2,
     governor: governor as unknown as KanonGovernor,
   };
 }

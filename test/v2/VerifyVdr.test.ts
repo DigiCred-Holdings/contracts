@@ -400,16 +400,16 @@ describe("v2 verify-vdr foreign governance", () => {
     await hostile.renounceRole(await hostile.DEFAULT_ADMIN_ROLE(), deployer.address);
     let problems = await vetWith({ governor, timelock: hostileAddress, membership });
     expect(problems.filter((x) => x.startsWith("vdr"))).to.deep.equal([
-      `vdrTimelock ${hostileAddress}: not the audited contracts/governance/KanonTimelock.sol:KanonTimelock build`,
+      `vdrTimelock ${hostileAddress}: not the audited contracts/v2/governance/KanonTimelockV2.sol:KanonTimelockV2 build`,
       `vdrMembership ${membership}: owner() is ${timelock}, expected ${hostileAddress}`,
       `vdrGovernor ${governor}: timelock() is ${timelock}, expected ${hostileAddress}`,
     ]);
 
-    const instant = await ethers.deployContract("KanonTimelock", [0, [], [ethers.ZeroAddress], ethers.ZeroAddress]);
+    const instant = await ethers.deployContract("KanonTimelockV2", [0, [], [ethers.ZeroAddress], ethers.ZeroAddress]);
     problems = await vetWith({ governor, timelock: await instant.getAddress(), membership });
     expect(problems.some((x) => /^vdrTimelock .*getMinDelay\(\) is 0, policy allows 1 to 604800/.test(x))).to.equal(true);
 
-    const otherTimelock = await ethers.deployContract("KanonTimelock", [60, [], [ethers.ZeroAddress], ethers.ZeroAddress]);
+    const otherTimelock = await ethers.deployContract("KanonTimelockV2", [60, [], [ethers.ZeroAddress], ethers.ZeroAddress]);
     const wrongTimelock = await ethers.deployContract("KanonGovernor", ["g", membership, await otherTimelock.getAddress(), 1, 5, 51]);
     const wrongTimelockAddress = await wrongTimelock.getAddress();
     problems = await vetWith({ governor: wrongTimelockAddress, timelock, membership });

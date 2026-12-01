@@ -14,7 +14,7 @@ export interface AllowlistProposal {
 /** What a new owner is, for the description. A timelock answers getMinDelay(). */
 async function describeOwner(owner: string): Promise<string> {
   if ((await ethers.provider.getCode(owner)) === "0x") return "an account with no code";
-  const delay = await (await ethers.getContractAt("KanonTimelock", owner)).getMinDelay().catch(() => null);
+  const delay = await (await ethers.getContractAt("KanonTimelockV2", owner)).getMinDelay().catch(() => null);
   return delay === null ? "a contract that is not a timelock" : `a timelock with a ${delay} s delay`;
 }
 

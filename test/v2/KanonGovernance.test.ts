@@ -397,7 +397,7 @@ describe("v2 Kanon governance", () => {
     const { kanon, members } = await loadFixture(kanonFixture);
     const voters = members.slice(0, 3);
     const governor = await kanon.governor.getAddress();
-    const next = await ethers.deployContract("KanonTimelock", [60, [governor], [ethers.ZeroAddress], ethers.ZeroAddress]);
+    const next = await ethers.deployContract("KanonTimelockV2", [60, [governor], [ethers.ZeroAddress], ethers.ZeroAddress]);
     const nextAddr = await next.getAddress();
     const move = kanon.governor.interface.encodeFunctionData("updateTimelock", [nextAddr]);
     await proposeAndExecute(kanon.governor, [governor], [0n], [move], "Move to a new timelock", voters);
@@ -417,7 +417,7 @@ describe("v2 Kanon governance", () => {
     const t = kanon.timelock;
     const governor = await g.getAddress();
     const timelock = await t.getAddress();
-    const unbound = await ethers.deployContract("KanonTimelock", [60, [], [ethers.ZeroAddress], ethers.ZeroAddress]);
+    const unbound = await ethers.deployContract("KanonTimelockV2", [60, [], [ethers.ZeroAddress], ethers.ZeroAddress]);
     const cases: [BaseContract, string, unknown[], string][] = [
       [g, "setVotingDelay", [120_961n], "GovernorVotingDelayTooLong"],
       [g, "setVotingPeriod", [120_961n], "GovernorVotingPeriodTooLong"],
@@ -456,7 +456,7 @@ describe("v2 Kanon governance", () => {
     const members = [m1.address, m2.address, m3.address];
     const base = { ...VOTING, name: "Bad", symbol: "BAD", members };
     const governor = await ethers.getContractFactory("KanonGovernor");
-    const timelock = await ethers.getContractFactory("KanonTimelock");
+    const timelock = await ethers.getContractFactory("KanonTimelockV2");
     await expect(deployGovernance({ ...base, quorumPercent: 67 })).to.be.revertedWithCustomError(governor, "GovernorQuorumTooHigh");
     await expect(deployGovernance({ ...base, votingDelay: 120_961 })).to.be.revertedWithCustomError(governor, "GovernorVotingDelayTooLong");
     await expect(deployGovernance({ ...base, votingPeriod: 120_961 })).to.be.revertedWithCustomError(governor, "GovernorVotingPeriodTooLong");
@@ -692,7 +692,7 @@ describe("v2 governance minimums: 3 members, 2 FOR votes", () => {
   it("refuses a proposal while the Governor has fewer than 3 members", async () => {
     const [owner, m1, m2] = await ethers.getSigners();
     const membership = await ethers.deployContract("KanonMembership", ["Two", "TWO", owner.address, []]);
-    const timelock = await ethers.deployContract("KanonTimelock", [60, [], [ethers.ZeroAddress], owner.address]);
+    const timelock = await ethers.deployContract("KanonTimelockV2", [60, [], [ethers.ZeroAddress], owner.address]);
     const governor = await ethers.deployContract("KanonGovernor", [
       "Two",
       await membership.getAddress(),
@@ -717,7 +717,7 @@ describe("v2 governance minimums: 3 members, 2 FOR votes", () => {
   it("defeats a proposal whose snapshot has fewer than 3 voters, even with 2 FOR", async () => {
     const [owner, m1, m2, m3] = await ethers.getSigners();
     const votes = await ethers.deployContract("MockVotes");
-    const timelock = await ethers.deployContract("KanonTimelock", [60, [], [ethers.ZeroAddress], owner.address]);
+    const timelock = await ethers.deployContract("KanonTimelockV2", [60, [], [ethers.ZeroAddress], owner.address]);
     const governor = await ethers.deployContract("KanonGovernor", [
       "Shrunk",
       await votes.getAddress(),
