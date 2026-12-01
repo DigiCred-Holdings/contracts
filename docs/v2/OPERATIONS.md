@@ -26,7 +26,9 @@ Watch these events on every v2 contract and alert unless the emitting transactio
 - `DeployerAdded`, `DeployerRemoved`, `OwnershipTransferred` on the allowlist, `OwnershipTransferStarted` and `OwnershipTransferred` on a membership
 - `VdrRegistered`, `VdrActiveSet` on the resolver
 - `Paused`, `Unpaused` (expected only from the pauser)
-- `OrgStatusChanged`, `OrgAdminChanged`, `DidStatusChanged`, `CredDefStatusChanged`, `SchemaStatusChanged`, `GrantChanged` (expected only from the VDR timelock, except an admin archiving its own record)
+- `OrgStatusChanged`, `DidStatusChanged`, `CredDefStatusChanged`, `SchemaStatusChanged` (expected only from the VDR timelock, except an admin archiving its own record)
+- `GrantChanged`: expected from the VDR timelock, or with `by` (the last field, the caller) equal to the admin of `ownerOrgId` at that block, which grants, suspends and revokes its own ORG_OWNED schema while the org is APPROVED (SCH-011). Alert on any other sender. Compare the owner-sent grants of each org with what the issuer platform sent, like `LeafInserted` below.
+- `OrgAdminChanged`: with `byGovernance=true` expected only from the VDR timelock. With `byGovernance=false` it is an org-initiated handover (`transferAdmin`, then `acceptAdmin` by the new admin, `/did-kanon/v2/org/admin` and `/did-kanon/v2/org/admin/accept` in the ACA-Py plugin). Not a governance bypass, but confirm each one with the issuer: a thief with the admin key can hand the org to itself and lock the issuer out (section 4).
 
 Per issuer, also watch `LeafInserted` and `LeafRevoked` volume against what the issuer platform sent. A burst it did not send is a stolen key (section 4).
 
@@ -47,6 +49,7 @@ In CrMS each tenant has one Kanon key, held by the multitenant agent. That key i
 1. One VDR proposal with both calls: `setOrgStatus(orgId, SUSPENDED)` and `replaceAdmin(orgId, freshKey)`. Together, so the old key never has a block in which it is admin of a suspended org (the admin can still rewrite the DID document then). Suspension stops `registerCredDef` and `insertLeaves`, and `replaceAdmin` drops the old admin's membership, so it can no longer revoke either. Do not pause the org registry: `replaceAdmin` and `removeMember` are `whenNotPaused`.
 2. Fix the exposure window, from the earliest time the key could have leaked to the block of step 1. Then triage every transaction the compromised address sent in that window, not only those from unknown addresses:
    - `MemberAdded` and `MemberRemoved`: the new admin removes every member it does not know (`removeMember`).
+   - `AdminTransferStarted` and `OrgAdminChanged` with `byGovernance=false`: a handover the issuer did not ask for means the thief moved the admin role. `replaceAdmin` in step 1 takes it back.
    - `LeafInserted` in each of the org's revocable cred defs: compare the indices with the issuer's own records (CrMS `KanonLeafRecord`) and revoke every index with no matching record. A planted leaf is a fully valid revocable credential when the thief also has the CL key.
    - `CredDefRegistered`: set every cred def registered in the window to REVOKED (SUSPENDED while still investigating). An alias cred def with the same CL `value` and no revocation passes wherever a relying party pins only `schema_id` and issuer.
    - `DidUpdated`: the new admin restores the DID document with fresh keys (`updateDid` works while the org is SUSPENDED).
