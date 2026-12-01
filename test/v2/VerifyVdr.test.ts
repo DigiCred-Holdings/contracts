@@ -105,6 +105,7 @@ describe("v2 verify-vdr", () => {
       "vdr revocation graceSeconds 60 s",
       `vdr governance org DID ${GOVERNANCE_ORG_ID} NONE`,
     ]);
+    await registerVdrViaKanon(s.kanon, s.vdr, "", s.members.slice(0, 2));
     await registerGovernanceDid(s.vdr, minimalDidDoc(), s.members.slice(0, 2));
     expect((await describeVdr(s.params.info))[1]).to.equal(`vdr governance org DID ${GOVERNANCE_ORG_ID} APPROVED`);
     expect(await s.vet()).to.deep.equal([]);
@@ -114,6 +115,7 @@ describe("v2 verify-vdr", () => {
 
   it("lists upgrades a Kanon proposal made and flags any other implementation change", async () => {
     const s = await deployStack();
+    await registerVdrViaKanon(s.kanon, s.vdr, "", s.members.slice(0, 2));
     const schemas = await s.vdr.registries.schemaRegistry.getAddress();
     const asProxy = await ethers.getContractAt("KanonRegistryBase", schemas);
     const next = await (await ethers.deployContract("KanonSchemaRegistry")).getAddress();
@@ -138,6 +140,7 @@ describe("v2 verify-vdr", () => {
 
   it("flags registries wired to contracts outside the VDR and an accept-all verifier (audit PoC A)", async () => {
     const s = await deployStack();
+    await registerVdrViaKanon(s.kanon, s.vdr, "", s.members.slice(0, 2));
     const regs = await s.vdr.info.registries();
     const vdrTimelock = await s.vdr.timelock.getAddress();
     const roles = { admin: s.params.kanonTimelock, upgrader: s.params.kanonTimelock, config: s.params.kanonTimelock, governance: vdrTimelock, pauser: s.params.pauser };
@@ -218,6 +221,7 @@ describe("v2 verify-vdr", () => {
 
   it("flags a timelock call scheduled outside the Governor even after the role is gone (audit PoC C)", async () => {
     const s = await deployStack();
+    await registerVdrViaKanon(s.kanon, s.vdr, "", s.members.slice(0, 2));
     const orgs = s.vdr.registries.orgRegistry as unknown as KanonOrgRegistry;
     await proposeAndExecute(
       s.vdr.governor,
@@ -277,9 +281,108 @@ describe("v2 verify-vdr", () => {
   });
 });
 
+const ROLE_IDS = ["DEFAULT_ADMIN", "UPGRADER", "CONFIG", "GOVERNANCE", "PAUSER"].map((r) => (r === "DEFAULT_ADMIN" ? ethers.ZeroHash : ethers.id(`kanon.v2.${r}_ROLE`)));
+
+/** A bootstrap that held every role at initialize, used them, then handed each to the expected holder and renounced. */
+async function deployResidueStack(s: Stack): Promise<{ info: string; revocations: KanonRevocationRegistry; acceptAll: string }> {
+  const d = s.deployer.address;
+  const roles = { admin: d, upgrader: d, config: d, governance: d, pauser: d };
+  const uups = async (name: string, args: unknown[]): Promise<string> =>
+    (await upgrades.deployProxy(await ethers.getContractFactory(name), args, { kind: "uups" })).getAddress();
+  const regs = await s.vdr.info.registries();
+  const orgs = await uups("KanonOrgRegistry", [roles, GOVERNANCE_ORG_ID, "Wyoming Education Governance"]);
+  const dids = await uups("KanonDidRegistry", [roles, orgs]);
+  const schemas = await uups("KanonSchemaRegistry", [roles, orgs]);
+  const credDefs = await uups("KanonCredDefRegistry", [roles, orgs, schemas, dids]);
+  const oldRevocations = await ethers.getContractAt("KanonRevocationRegistry", regs.revocationRegistry);
+  const deps = await oldRevocations.dependencies();
+  const verifier = await oldRevocations.verifierOf(1);
+  const revocationsAddress = await uups("KanonRevocationRegistry", [roles, orgs, dids, credDefs, deps.hasher, verifier, 60]);
+  const g = await s.vdr.info.governance();
+  const registries = { orgRegistry: orgs, didRegistry: dids, schemaRegistry: schemas, credDefRegistry: credDefs, revocationRegistry: revocationsAddress };
+  const info = await uups("KanonVdrInfo", [roles, "nyedu", registries, { governor: g.governor, timelock: g.timelock, membership: g.membership }, "https://gov.example/nyedu"]);
+
+  const orgRegistry = await ethers.getContractAt("KanonOrgRegistry", orgs);
+  await orgRegistry.registerOrg(uuidV4(), s.outsider.address, "Issuer nobody voted on", ALL_CAPS, Status.APPROVED);
+  const revocations = await ethers.getContractAt("KanonRevocationRegistry", revocationsAddress);
+  const acceptAll = await (await deployMockVerifier(ethers.id("accept all"), false)).getAddress();
+  await revocations.setVerifier(2, acceptAll);
+  await revocations.setActiveCircuit(2);
+  await revocations.setActiveCircuit(1);
+
+  const holders = [s.params.kanonTimelock, s.params.kanonTimelock, s.params.kanonTimelock, g.timelock, s.params.pauser];
+  for (const address of [orgs, dids, schemas, credDefs, revocationsAddress, info]) {
+    const c = await ethers.getContractAt("KanonRegistryBase", address);
+    for (const [i, role] of ROLE_IDS.entries()) await c.grantRole(role, holders[i]);
+    for (const role of [...ROLE_IDS].reverse()) await c.renounceRole(role, d);
+  }
+  return { info, revocations, acceptAll };
+}
+
+describe("v2 verify-vdr role history and fresh stack", () => {
+  it("flags a stack whose bootstrap held every role, planted state and then handed over (audit residue PoC)", async () => {
+    const s = await deployStack();
+    const residue = await deployResidueStack(s);
+    const report = await vetVdr({ ...s.params, info: residue.info });
+    expect(report.registered).to.equal(false);
+    const d = s.deployer.address;
+    const has = (re: RegExp): boolean => report.problems.some((x) => re.test(x));
+    for (const label of ["info", "orgRegistry", "didRegistry", "schemaRegistry", "credDefRegistry", "revocationRegistry"]) {
+      expect(has(new RegExp(`^${label} .*: the proxy constructor granted DEFAULT_ADMIN to ${d}, expected ${s.params.kanonTimelock}$`)), label).to.equal(true);
+      expect(has(new RegExp(`^${label} .*: granted GOVERNANCE to .* outside the proxy constructor and Kanon proposals`)), label).to.equal(true);
+      expect(has(new RegExp(`^${label} .*: revoked UPGRADER from ${d} outside the proxy constructor and Kanon proposals`)), label).to.equal(true);
+    }
+    expect(report.problems.filter((x) => / held by \[/.test(x))).to.deep.equal([]);
+    expect(has(/^orgRegistry .*: 2 orgs registered, expected only the governance org$/)).to.equal(true);
+    expect(has(new RegExp(`^orgRegistry .*: the governance org admin is ${d}, expected the VDR timelock`))).to.equal(true);
+    expect(has(/^revocationRegistry .*: verifier for circuit 2 set after the proxy constructor/)).to.equal(true);
+    expect(has(/^revocationRegistry .*: active circuit changed after the proxy constructor/)).to.equal(true);
+    expect(has(/^orgRegistry .*: changed in tx 0x[0-9a-f]{64} before the VDR is registered/)).to.equal(true);
+    expect(report.problems).to.include(
+      `revocationRegistry: verifier ${residue.acceptAll} for circuit 2 is not the audited contracts/v2/verifiers/KanonNrVerifierV2.sol:KanonNrVerifierV2 build`,
+    );
+  });
+
+  it("vets the verifier of every circuit, not only the active one", async () => {
+    const s = await deployStack();
+    await registerVdrViaKanon(s.kanon, s.vdr, "", s.members.slice(0, 2));
+    const revocations = s.vdr.registries.revocationRegistry as unknown as KanonRevocationRegistry;
+    const acceptAll = await (await deployMockVerifier(ethers.id("accept all"), false)).getAddress();
+    const target = await revocations.getAddress();
+    const calls = [revocations.interface.encodeFunctionData("setVerifier", [2, acceptAll])];
+    await proposeAndExecute(s.kanon.governor, [target], [0n], calls, "Verifier for circuit 2", s.members.slice(0, 2));
+    expect(await revocations.activeCircuit()).to.equal(1n);
+    expect(await s.vet()).to.deep.equal([
+      `revocationRegistry: verifier ${acceptAll} for circuit 2 is not the audited contracts/v2/verifiers/KanonNrVerifierV2.sol:KanonNrVerifierV2 build`,
+    ]);
+  });
+
+  it("flags a fresh-stack change a Kanon proposal can make before registerVdr, and a pause", async () => {
+    const s = await deployStack();
+    const revocations = s.vdr.registries.revocationRegistry as unknown as KanonRevocationRegistry;
+    const target = await revocations.getAddress();
+    const verifier = await revocations.verifierOf(1);
+    const calls = [revocations.interface.encodeFunctionData("setVerifier", [2, verifier]), revocations.interface.encodeFunctionData("setActiveCircuit", [2])];
+    await proposeAndExecute(s.kanon.governor, [target, target], [0n, 0n], calls, "Circuit 2 before registration", s.members.slice(0, 2));
+    const [, , , , pauser] = await ethers.getSigners();
+    await (await ethers.getContractAt("KanonRegistryBase", target)).connect(pauser).pause();
+    const problems = await s.vet();
+    expect(problems).to.have.length(4);
+    expect(problems).to.include(`revocationRegistry ${target}: paused`);
+    for (const re of [
+      /verifier for circuit 2 set after the proxy constructor in tx 0x[0-9a-f]{64}$/,
+      /active circuit changed after the proxy constructor in tx 0x[0-9a-f]{64}$/,
+      /changed in tx 0x[0-9a-f]{64} before the VDR is registered, outside the proxy constructor and Kanon proposals$/,
+    ]) {
+      expect(problems.filter((x) => x.startsWith(`revocationRegistry ${target}: `) && re.test(x)), String(re)).to.have.length(1);
+    }
+  });
+});
+
 describe("v2 verify-vdr foreign governance", () => {
   it("flags a foreign VDR timelock and a Governor wired to another timelock or membership", async () => {
     const s = await deployStack();
+    await registerVdrViaKanon(s.kanon, s.vdr, "", s.members.slice(0, 2));
     const { deployer } = s;
     const [, m1, m2, , , m3] = await ethers.getSigners();
     const governor = await s.vdr.governor.getAddress();

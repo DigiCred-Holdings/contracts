@@ -1,12 +1,13 @@
 import { expect } from "chai";
-import { ethers } from "hardhat";
+import { ethers, upgrades } from "hardhat";
 import { SnapshotRestorer, takeSnapshot } from "@nomicfoundation/hardhat-network-helpers";
 import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
-import { KanonDeployment, deployKanon } from "../../scripts/v2/deploy";
+import { KanonDeployment, deployKanon, deployVdr, registerVdrViaKanon } from "../../scripts/v2/deploy";
 import { DEPLOY_ALLOWLIST_ADDRESS, proposeAndExecute } from "../../scripts/v2/lib";
 import { buildAllowlistProposal } from "../../scripts/v2/propose-deployers";
 import { KanonVetParams, vetKanon } from "../../scripts/v2/verify-kanon";
 import { predeploy } from "./platformHelpers";
+import { deployMockVerifier } from "./helpers";
 
 const KANON_TIMING = { votingDelay: 1, votingPeriod: 5, timelockDelay: 60 };
 
@@ -85,6 +86,64 @@ describe("v2 verify-kanon", () => {
     await impersonate(r.params.kanonTimelock, (t) => resolver.connect(t).grantRole(registrar, r.outsider.address));
     problems = (await vetKanon(r.params)).problems;
     expect(problems.some((x) => /^resolver .*REGISTRAR held by/.test(x) && x.includes(r.outsider.address))).to.equal(true);
+  });
+
+  it("lists every VDR a Kanon proposal registered", async () => {
+    const r = await deployRoot();
+    const vdr = await deployVdr({
+      ...KANON_TIMING,
+      quorumPercent: 51,
+      kanon: r.kanon,
+      name: "wyedu",
+      governanceOrgId: "0x3f2504e04f8941d39a0c0305e82c3301",
+      governanceOrgName: "Wyoming Education Governance",
+      endpoint: "https://governance.wyedu.example",
+      members: r.members.map((m) => m.address),
+      pauser: r.params.pauser,
+      verifier: await (await deployMockVerifier()).getAddress(),
+    });
+    await registerVdrViaKanon(r.kanon, vdr, "", r.members.slice(0, 2));
+    const report = await vetKanon(r.params);
+    expect(report.problems).to.deep.equal([]);
+    expect(report.vdrs).to.have.length(1);
+    expect(report.vdrs[0]).to.match(
+      new RegExp(`^resolver ${r.params.resolver}: registered VDR wyedu at ${await vdr.info.getAddress()} by a Kanon proposal in tx 0x[0-9a-f]{64}$`),
+    );
+  });
+
+  it("flags a resolver whose bootstrap held every role, registered a VDR and then handed over (audit residue PoC)", async () => {
+    const r = await deployRoot();
+    const [deployer] = await ethers.getSigners();
+    const d = deployer.address;
+    const resolver = await ethers.getContractAt(
+      "KanonResolverRegistry",
+      await (await upgrades.deployProxy(await ethers.getContractFactory("KanonResolverRegistry"), [d, d, d, d], { kind: "uups" })).getAddress(),
+    );
+    const vdr = await deployVdr({
+      ...KANON_TIMING,
+      quorumPercent: 51,
+      kanon: r.kanon,
+      name: "wyedu",
+      governanceOrgId: "0x3f2504e04f8941d39a0c0305e82c3301",
+      governanceOrgName: "Wyoming Education Governance",
+      endpoint: "https://governance.wyedu.example",
+      members: r.members.map((m) => m.address),
+      pauser: r.params.pauser,
+      verifier: await (await deployMockVerifier()).getAddress(),
+    });
+    await resolver.registerVdr("wyedu", await vdr.info.getAddress(), "");
+    const roles = [await resolver.DEFAULT_ADMIN_ROLE(), await resolver.REGISTRAR_ROLE(), await resolver.UPGRADER_ROLE(), await resolver.PAUSER_ROLE()];
+    const holders = [r.params.kanonTimelock, r.params.kanonTimelock, r.params.kanonTimelock, r.params.pauser];
+    for (const [i, role] of roles.entries()) await resolver.grantRole(role, holders[i]);
+    for (const role of [...roles].reverse()) await resolver.renounceRole(role, d);
+
+    const address = await resolver.getAddress();
+    const report = await vetKanon({ ...r.params, resolver: address });
+    expect(report.vdrs).to.deep.equal([]);
+    expect(report.problems.filter((x) => / held by \[/.test(x))).to.deep.equal([]);
+    expect(report.problems.some((x) => new RegExp(`^resolver ${address}: registered VDR wyedu at .* outside a Kanon proposal in tx 0x`).test(x))).to.equal(true);
+    expect(report.problems).to.include(`resolver ${address}: the proxy constructor granted REGISTRAR to ${d}, expected ${r.params.kanonTimelock}`);
+    expect(report.problems.some((x) => x.startsWith(`resolver ${address}: revoked REGISTRAR from ${d} outside the proxy constructor and Kanon proposals`))).to.equal(true);
   });
 
   it("checks the allowlist owner and that every allowlist upgrade came from a Kanon proposal", async () => {

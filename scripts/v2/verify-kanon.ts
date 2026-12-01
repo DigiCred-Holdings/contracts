@@ -2,7 +2,18 @@ import { ethers } from "hardhat";
 import { getAddress, id, ZeroAddress, ZeroHash } from "ethers";
 import { DEPLOY_ALLOWLIST_ADDRESS, chainKind, hasDeployAllowlist } from "./lib";
 import { vetAllowlist } from "./verify-allowlist";
-import { GOVERNANCE_POLICY, GovernancePolicy, describeGovernance, pagedLogs, roleHolders, runsBuild, vetGovernance, vetProxy } from "./verify-vdr";
+import {
+  GOVERNANCE_POLICY,
+  GovernancePolicy,
+  describeGovernance,
+  executedBy,
+  pagedLogs,
+  roleHolders,
+  runsBuild,
+  vetGovernance,
+  vetProxy,
+  vetRoleHistory,
+} from "./verify-vdr";
 
 // Every VDR's DEFAULT_ADMIN, UPGRADER and CONFIG, the resolver and the deploy allowlist hang off the Kanon timelock,
 // so members check the Kanon root itself after bootstrap, after removing the bootstrap deployer, and before trusting
@@ -37,6 +48,8 @@ export interface KanonReport {
   allowlistImplementations: string[];
   /** Resolver upgrades Kanon proposals made, for members to match with those proposals. */
   upgrades: string[];
+  /** Every registerVdr the resolver ran, for members to match with their proposals. */
+  vdrs: string[];
 }
 
 export async function vetKanon(p: KanonVetParams): Promise<KanonReport> {
@@ -73,6 +86,19 @@ export async function vetKanon(p: KanonVetParams): Promise<KanonReport> {
       problems.push(`resolver ${p.resolver}: ${role} held by [${got.join(", ")}], expected [${want[role]}]`);
     }
   }
+  const expected = new Map(
+    (Object.entries(RESOLVER_ROLES) as [keyof typeof RESOLVER_ROLES, string][]).map(([role, roleId]) => [roleId, { name: role, holder: want[role] }]),
+  );
+  problems.push(...(await vetRoleHistory("resolver", p.resolver, expected, timelock)));
+
+  const vdrs: string[] = [];
+  const resolver = await ethers.getContractAt("KanonResolverRegistry", p.resolver);
+  for (const log of await pagedLogs(p.resolver, [resolver.interface.getEvent("VdrRegistered").topicHash])) {
+    const { name, info } = resolver.interface.parseLog(log)!.args;
+    const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
+    if (executedBy(receipt, timelock, p.resolver)) vdrs.push(`resolver ${p.resolver}: registered VDR ${name} at ${info} by a Kanon proposal in tx ${log.transactionHash}`);
+    else problems.push(`resolver ${p.resolver}: registered VDR ${name} at ${info} outside a Kanon proposal in tx ${log.transactionHash}`);
+  }
 
   const allowlistImplementations: string[] = [];
   if (await hasDeployAllowlist()) {
@@ -87,7 +113,7 @@ export async function vetKanon(p: KanonVetParams): Promise<KanonReport> {
   } else if (p.requireAllowlist ?? true) {
     problems.push(`allowlist ${DEPLOY_ALLOWLIST_ADDRESS}: no code, the genesis must predeploy it`);
   }
-  return { problems, governor, membership, allowlistImplementations, upgrades: resolverProxy.upgrades };
+  return { problems, governor, membership, allowlistImplementations, upgrades: resolverProxy.upgrades, vdrs };
 }
 
 async function main(): Promise<void> {
@@ -106,7 +132,7 @@ async function main(): Promise<void> {
     for (const line of await describeGovernance(g, "kanon")) console.log(line);
   }
   for (const impl of report.allowlistImplementations) console.log(`allowlist upgraded to ${impl}`);
-  for (const line of report.upgrades) console.log(line);
+  for (const line of [...report.upgrades, ...report.vdrs]) console.log(line);
   for (const problem of report.problems) console.log(`FAIL ${problem}`);
   if (report.problems.length > 0) process.exitCode = 1;
   else console.log("ok: the Kanon root runs the audited builds and only Kanon governance controls it");

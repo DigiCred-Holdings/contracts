@@ -3,6 +3,7 @@ import { readFileSync } from "fs";
 import { join } from "path";
 import { getAddress, id, Log, TransactionReceipt, ZeroAddress, ZeroHash } from "ethers";
 import { DEFAULT_GRACE_SECONDS } from "./deploy";
+import { KanonRevocationRegistry } from "../../typechain-types";
 import { chainKind, requireVerifierAllowed } from "./lib";
 
 // Pre-vote check for a registerVdr proposal. registerVdr itself can't tell who controls a stack, because a hostile
@@ -150,6 +151,73 @@ export async function roleHolders(target: string): Promise<Map<string, Set<strin
   return holders;
 }
 
+const ROLE_EVENTS = new ethers.Interface([
+  "event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender)",
+  "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)",
+]);
+
+function fromConstructor(receipt: TransactionReceipt | null, address: string): boolean {
+  return receipt?.contractAddress != null && getAddress(receipt.contractAddress) === getAddress(address);
+}
+
+/** True when the receipt carries a CallExecuted of `timelock` whose target is `target`. */
+export function executedBy(receipt: TransactionReceipt | null, timelock: string, target: string): boolean {
+  return (receipt?.logs ?? []).some(
+    (log) =>
+      getAddress(log.address) === getAddress(timelock) &&
+      log.topics[0] === CALL_EXECUTED &&
+      getAddress(KANON_CALLS.parseLog(log)!.args.target as string) === getAddress(target),
+  );
+}
+
+export interface ExpectedRole {
+  name: string;
+  holder: string;
+}
+
+/**
+ * Who could ever act on the contract, not only who holds each role now. A holder can use a role and then hand it on,
+ * and what it wrote stays. So every role change after the proxy constructor must be a Kanon proposal on this contract,
+ * and every constructor grant must name the expected holder, unless a Kanon proposal took it back later.
+ */
+export async function vetRoleHistory(
+  label: string,
+  address: string,
+  expected: Map<string, ExpectedRole>,
+  kanonTimelock: string,
+): Promise<string[]> {
+  const problems: string[] = [];
+  const events: { granted: boolean; role: string; account: string; ctor: boolean; kanon: boolean }[] = [];
+  const topics = [ROLE_EVENTS.getEvent("RoleGranted")!.topicHash, ROLE_EVENTS.getEvent("RoleRevoked")!.topicHash];
+  for (const log of await pagedLogs(address, [topics])) {
+    const parsed = ROLE_EVENTS.parseLog(log)!;
+    const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
+    const event = {
+      granted: parsed.name === "RoleGranted",
+      role: parsed.args.role as string,
+      account: getAddress(parsed.args.account as string),
+      ctor: fromConstructor(receipt, address),
+      kanon: executedBy(receipt, kanonTimelock, address),
+    };
+    events.push(event);
+    const role = expected.get(event.role)?.name ?? event.role;
+    if (!event.ctor && !event.kanon) {
+      const what = event.granted ? `granted ${role} to` : `revoked ${role} from`;
+      problems.push(`${label} ${address}: ${what} ${event.account} outside the proxy constructor and Kanon proposals in tx ${log.transactionHash}`);
+    }
+  }
+  for (const [i, e] of events.entries()) {
+    if (!e.granted || !e.ctor) continue;
+    const want = expected.get(e.role);
+    if (want !== undefined && e.account === getAddress(want.holder)) continue;
+    const takenBack = events.slice(i + 1).some((r) => !r.granted && r.kanon && r.role === e.role && r.account === e.account);
+    if (!takenBack) {
+      problems.push(`${label} ${address}: the proxy constructor granted ${want?.name ?? e.role} to ${e.account}, expected ${want?.holder ?? "no holder"}`);
+    }
+  }
+  return problems;
+}
+
 export async function implementationOf(proxy: string): Promise<string | null> {
   const slot = await ethers.provider.getStorage(proxy, IMPLEMENTATION_SLOT);
   return BigInt(slot) === 0n ? null : getAddress("0x" + slot.slice(26));
@@ -251,6 +319,8 @@ export interface VdrReport {
   /** Empty when the stack is wired and administered as deployVdr leaves it. */
   problems: string[];
   upgrades: string[];
+  /** False before registerVdr, when the stack must also be fresh. */
+  registered: boolean;
 }
 
 export async function vetVdr(p: VetParams): Promise<VdrReport> {
@@ -291,6 +361,8 @@ export async function vetVdr(p: VetParams): Promise<VdrReport> {
         problems.push(`${label} ${address}: ${role} held by [${got.join(", ")}], expected [${want[role]}]`);
       }
     }
+    const expected = new Map(ROLE_NAMES.map((role) => [ROLE_IDS[role], { name: role, holder: want[role] }]));
+    problems.push(...(await vetRoleHistory(label, address, expected, p.kanonTimelock)));
   }
 
   // the dependency getters only exist on the audited build
@@ -307,7 +379,64 @@ export async function vetVdr(p: VetParams): Promise<VdrReport> {
   const name = await info.vdrName().catch(() => "");
   const g = { governor: governance.governor, timelock: governance.timelock, membership: governance.membership };
   problems.push(...(await vetOverlap(p.resolver, name, p.info, { ...targets, ...g })));
-  return { problems, upgrades };
+  const registered = await isRegistered(p.resolver, name, p.info);
+  if (!registered && audited) problems.push(...(await vetFresh(targets, p.kanonTimelock, governance.timelock)));
+  return { problems, upgrades, registered };
+}
+
+async function isRegistered(resolverAddress: string, name: string, info: string): Promise<boolean> {
+  const resolver = await ethers.getContractAt("KanonResolverRegistry", resolverAddress);
+  if (name === "" || !(await resolver.exists(name).catch(() => false))) return false;
+  return getAddress(await resolver.infoOf(name)) === getAddress(info);
+}
+
+const FRESH_EVENTS = new ethers.Interface([
+  "event VerifierSet(uint32 indexed circuit, address verifier, bytes32 vkeyHash, bool isDev)",
+  "event ActiveCircuitSet(uint32 from, uint32 to)",
+]);
+
+/**
+ * Before registerVdr nothing may have happened to the stack except its proxy constructors and Kanon proposals, so no
+ * state is left from a bootstrap that held a role for a while: one org (the governance org, administered by the VDR
+ * timelock), no DIDs, schemas, cred defs or revocation registries, the constructor's verifier only, nothing paused.
+ */
+async function vetFresh(targets: Record<keyof typeof CONTRACTS, string>, kanonTimelock: string, vdrTimelock: string): Promise<string[]> {
+  const problems: string[] = [];
+  for (const [label, address] of Object.entries(targets)) {
+    const seen = new Set<string>();
+    for (const log of await pagedLogs(address, [])) {
+      if (seen.has(log.transactionHash)) continue;
+      seen.add(log.transactionHash);
+      const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
+      if (fromConstructor(receipt, address) || executedBy(receipt, kanonTimelock, address)) continue;
+      problems.push(`${label} ${address}: changed in tx ${log.transactionHash} before the VDR is registered, outside the proxy constructor and Kanon proposals`);
+    }
+    if (await (await ethers.getContractAt("KanonRegistryBase", address)).paused()) problems.push(`${label} ${address}: paused`);
+  }
+
+  const orgs = await ethers.getContractAt("KanonOrgRegistry", targets.orgRegistry);
+  const registered = await pagedLogs(targets.orgRegistry, [orgs.interface.getEvent("OrgRegistered").topicHash]);
+  if (registered.length !== 1) problems.push(`orgRegistry ${targets.orgRegistry}: ${registered.length} orgs registered, expected only the governance org`);
+  const admin = getAddress((await orgs.getOrg(await orgs.governanceOrgId())).admin);
+  if (admin !== getAddress(vdrTimelock)) {
+    problems.push(`orgRegistry ${targets.orgRegistry}: the governance org admin is ${admin}, expected the VDR timelock ${vdrTimelock}`);
+  }
+  if (!(await (await ethers.getContractAt("KanonDidRegistry", targets.didRegistry)).didApprovalRequired())) {
+    problems.push(`didRegistry ${targets.didRegistry}: didApprovalRequired() is false, expected true`);
+  }
+
+  const revocations = targets.revocationRegistry;
+  for (const log of await pagedLogs(revocations, [FRESH_EVENTS.getEvent("VerifierSet")!.topicHash])) {
+    const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
+    if (fromConstructor(receipt, revocations)) continue;
+    const circuit = FRESH_EVENTS.parseLog(log)!.args.circuit as bigint;
+    problems.push(`revocationRegistry ${revocations}: verifier for circuit ${circuit} set after the proxy constructor in tx ${log.transactionHash}`);
+  }
+  for (const log of await pagedLogs(revocations, [FRESH_EVENTS.getEvent("ActiveCircuitSet")!.topicHash])) {
+    if (fromConstructor(await ethers.provider.getTransactionReceipt(log.transactionHash), revocations)) continue;
+    problems.push(`revocationRegistry ${revocations}: active circuit changed after the proxy constructor in tx ${log.transactionHash}`);
+  }
+  return problems;
 }
 
 interface Registries {
@@ -351,12 +480,32 @@ function trackedVkeyHash(): string {
   return manifest.vkeyHash.toLowerCase();
 }
 
-/** IS_DEV is self-reported, so the verifier must also be the audited build of the tracked verification key. */
+const CIRCUIT_EVENTS = new ethers.Interface([
+  "event VerifierSet(uint32 indexed circuit, address verifier, bytes32 vkeyHash, bool isDev)",
+  "event RevocationRegistryCreated(bytes32 indexed credDefKey, bytes16 indexed issuerOrgId, bytes16 indexed credDefId, uint32 circuit)",
+]);
+
+/**
+ * A revocation registry keeps the circuit it was created with, so every circuit that has a verifier or a registry is
+ * vetted, not only the active one.
+ */
 async function vetVerifier(revocationRegistry: string): Promise<string[]> {
   const revocations = await ethers.getContractAt("KanonRevocationRegistry", revocationRegistry);
-  const circuit = await revocations.activeCircuit().catch(() => 0n);
+  const active = await revocations.activeCircuit().catch(() => 0n);
+  const circuits = new Set<bigint>([BigInt(active)]);
+  const topics = [CIRCUIT_EVENTS.getEvent("VerifierSet")!.topicHash, CIRCUIT_EVENTS.getEvent("RevocationRegistryCreated")!.topicHash];
+  for (const log of await pagedLogs(revocationRegistry, [topics])) {
+    circuits.add(BigInt(CIRCUIT_EVENTS.parseLog(log)!.args.circuit as bigint));
+  }
+  const problems: string[] = [];
+  for (const circuit of circuits) problems.push(...(await vetCircuitVerifier(revocations, circuit, circuit === BigInt(active))));
+  return problems;
+}
+
+/** IS_DEV is self-reported, so the verifier must also be the audited build of the tracked verification key. */
+async function vetCircuitVerifier(revocations: KanonRevocationRegistry, circuit: bigint, active: boolean): Promise<string[]> {
   const verifierAddress = await revocations.verifierOf(circuit).catch(() => ZeroAddress);
-  if (verifierAddress === ZeroAddress) return [`revocationRegistry: no verifier for the active circuit ${circuit}`];
+  if (verifierAddress === ZeroAddress) return [`revocationRegistry: no verifier for the ${active ? "active " : ""}circuit ${circuit}`];
   if (!(await runsBuild(verifierAddress, VERIFIER_FQN))) {
     return [`revocationRegistry: verifier ${verifierAddress} for circuit ${circuit} is not the audited ${VERIFIER_FQN} build`];
   }
@@ -545,7 +694,8 @@ async function main(): Promise<void> {
   for (const line of await describeGovernance(await info.governance(), "vdr")) console.log(line);
   for (const line of await describeVdr(params.info)) console.log(line);
   const vdr = await vetVdr(params);
-  for (const line of [...kanon.upgrades, ...vdr.upgrades]) console.log(line);
+  for (const line of [...kanon.upgrades, ...kanon.vdrs, ...vdr.upgrades]) console.log(line);
+  if (!vdr.registered) console.log("vdr not registered yet, so the stack must also be fresh");
   const problems = [...kanon.problems, ...vdr.problems];
   for (const problem of problems) console.log(`FAIL ${problem}`);
   if (problems.length > 0) process.exitCode = 1;
