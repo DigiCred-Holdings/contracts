@@ -1,8 +1,11 @@
 import { expect } from "chai";
-import { ethers, upgrades } from "hardhat";
+import hre, { ethers, upgrades } from "hardhat";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { deployKanon, deployVdr, registerVdrViaKanon } from "../../scripts/v2/deploy";
 import { proposeAndExecute } from "../../scripts/v2/lib";
-import { buildUpgradeProposal, proxyRole, requireCleanCheckoutAt } from "../../scripts/v2/propose-upgrade";
+import { buildUpgradeProposal, proxyRole, requireCleanCheckoutAt, resolveUpgradeRef } from "../../scripts/v2/propose-upgrade";
 import { deployMockVerifier } from "./helpers";
 
 const VOTING = { votingDelay: 1, votingPeriod: 5, quorumPercent: 51, timelockDelay: 60 };
@@ -67,5 +70,68 @@ describe("v2 propose-upgrade", () => {
       expect(await proxyRole(resolver, address)).to.deep.equal({ contract, label: `VDR wyedu ${field}` });
     }
     expect(await proxyRole(resolver, await kanon.timelock.getAddress())).to.equal(null);
+  });
+
+  it("refuses an upgrade whose proxy does not run the build of the upgrade-refs release the layout was checked against", async () => {
+    const [, m1, m2, m3, pauser] = await ethers.getSigners();
+    const members = [m1.address, m2.address, m3.address];
+    const kanon = await deployKanon({ ...VOTING, pauser: pauser.address, members });
+    const vdr = await deployVdr({
+      ...VOTING,
+      kanon,
+      name: "wyedu",
+      governanceOrgId: "0x3f2504e04f8941d39a0c0305e82c3301",
+      governanceOrgName: "Wyoming Education Governance",
+      endpoint: "https://governance.wyedu.example",
+      members,
+      pauser: pauser.address,
+      verifier: await (await deployMockVerifier()).getAddress(),
+    });
+    await registerVdrViaKanon(kanon, vdr, "", [m1, m2]);
+    const resolver = await kanon.resolver.getAddress();
+    const proxy = await vdr.registries.schemaRegistry.getAddress();
+    const current = await upgrades.erc1967.getImplementationAddress(proxy);
+    const next = await (await ethers.deployContract("KanonSchemaRegistry")).getAddress();
+    const base = { contract: "KanonSchemaRegistry" as const, proxy, implementation: next, commit: COMMIT, resolver };
+
+    const fqn = "contracts/v2/registries/KanonSchemaRegistry.sol:KanonSchemaRegistry";
+    const [source, name] = fqn.split(":");
+    const deployed = (await hre.artifacts.getBuildInfo(fqn))!.output.contracts[source][name].evm.deployedBytecode;
+    const dir = mkdtempSync(join(tmpdir(), "kanon-refs-"));
+    try {
+      const release = (ref: string, object: string): void => {
+        mkdirSync(join(dir, ref));
+        const info = { output: { contracts: { [source]: { [name]: { evm: { deployedBytecode: { ...deployed, object } } } } } } };
+        writeFileSync(join(dir, ref, "build-info.json"), JSON.stringify(info));
+      };
+      release("2.0.0", deployed.object);
+      release("2.0.1", deployed.object.slice(0, -2) + (deployed.object.endsWith("00") ? "01" : "00"));
+
+      const stale = { dir, name: "2.0.1" };
+      await expect(buildUpgradeProposal({ ...base, ref: stale })).to.be.rejectedWith(
+        new RegExp(`${proxy} runs ${current}, which is not the ${fqn} build in upgrade-refs/2.0.1`),
+      );
+      const proposal = await buildUpgradeProposal({ ...base, ref: { dir, name: "2.0.0" } });
+      expect(proposal.description).to.match(/, layout checked against upgrade-refs\/2\.0\.0\)$/);
+
+      release("2.0.10", deployed.object);
+      const saved = { dir: process.env.KANON_UPGRADE_REFS_DIR, ref: process.env.KANON_UPGRADE_REF };
+      try {
+        process.env.KANON_UPGRADE_REFS_DIR = dir;
+        delete process.env.KANON_UPGRADE_REF;
+        expect(resolveUpgradeRef()).to.deep.equal({ dir, name: "2.0.10" });
+        process.env.KANON_UPGRADE_REF = "2.0.1";
+        expect(resolveUpgradeRef()).to.deep.equal({ dir, name: "2.0.1" });
+        process.env.KANON_UPGRADE_REF = "9.9.9";
+        expect(() => resolveUpgradeRef()).to.throw(/no build-info at/);
+      } finally {
+        for (const [key, value] of [["KANON_UPGRADE_REFS_DIR", saved.dir], ["KANON_UPGRADE_REF", saved.ref]] as const) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

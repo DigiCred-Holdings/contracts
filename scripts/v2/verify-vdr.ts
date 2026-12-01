@@ -1,5 +1,5 @@
 import hre, { ethers } from "hardhat";
-import { readFileSync } from "fs";
+import { readdirSync, readFileSync } from "fs";
 import { join } from "path";
 import { AbiCoder, getAddress, id, keccak256, Log, toBeHex, TransactionReceipt, ZeroAddress, ZeroHash } from "ethers";
 import { DEFAULT_GRACE_SECONDS } from "./deploy";
@@ -90,11 +90,39 @@ export interface Governance {
   membership: string;
 }
 
-export async function expectedRuntime(fqn: string): Promise<{ code: string; immutables: { start: number; length: number }[] }> {
-  const buildInfo = await hre.artifacts.getBuildInfo(fqn);
-  if (buildInfo === undefined) throw new Error(`no build info for ${fqn}, run npx hardhat compile`);
+interface DeployedBytecode {
+  object: string;
+  immutableReferences?: Record<string, { start: number; length: number }[]>;
+}
+
+interface BuildInfoFile {
+  output?: { contracts?: Record<string, Record<string, { evm: { deployedBytecode: DeployedBytecode } }>> };
+}
+
+/** From the build-info json files in `dir` (an upgrade-refs release), the first that compiled `source:name`. */
+function deployedBytecodeIn(dir: string, source: string, name: string): DeployedBytecode {
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".json")).sort()) {
+    const info = JSON.parse(readFileSync(join(dir, file), "utf8")) as BuildInfoFile;
+    const found = info.output?.contracts?.[source]?.[name];
+    if (found !== undefined) return found.evm.deployedBytecode;
+  }
+  throw new Error(`no build info for ${source}:${name} in ${dir}`);
+}
+
+/** The runtime of `fqn` in this checkout's build, or in the build-info files of `buildInfoDir` when given. */
+export async function expectedRuntime(
+  fqn: string,
+  buildInfoDir?: string,
+): Promise<{ code: string; immutables: { start: number; length: number }[] }> {
   const [source, name] = fqn.split(":");
-  const out = buildInfo.output.contracts[source][name].evm.deployedBytecode;
+  let out: DeployedBytecode;
+  if (buildInfoDir === undefined) {
+    const buildInfo = await hre.artifacts.getBuildInfo(fqn);
+    if (buildInfo === undefined) throw new Error(`no build info for ${fqn}, run npx hardhat compile`);
+    out = buildInfo.output.contracts[source][name].evm.deployedBytecode;
+  } else {
+    out = deployedBytecodeIn(buildInfoDir, source, name);
+  }
   const immutables = Object.values(out.immutableReferences ?? {}).flat();
   return { code: "0x" + out.object, immutables };
 }
@@ -105,8 +133,8 @@ export function mask(code: string, refs: { start: number; length: number }[]): s
   return ethers.hexlify(bytes);
 }
 
-export async function runsBuild(address: string, fqn: string): Promise<boolean> {
-  const expected = await expectedRuntime(fqn);
+export async function runsBuild(address: string, fqn: string, buildInfoDir?: string): Promise<boolean> {
+  const expected = await expectedRuntime(fqn, buildInfoDir);
   const onChain = await ethers.provider.getCode(address);
   return onChain !== "0x" && mask(onChain, expected.immutables) === mask(expected.code, expected.immutables);
 }

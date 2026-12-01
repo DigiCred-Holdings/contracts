@@ -1,13 +1,14 @@
 import hre, { ethers } from "hardhat";
 import { execFileSync } from "child_process";
-import { existsSync } from "fs";
-import { join } from "path";
+import { existsSync, readdirSync } from "fs";
+import { join, resolve } from "path";
 import { getAddress, isAddress } from "ethers";
 import { DEV_CHAIN_IDS, withProposer } from "./lib";
 import { implementationOf, runsBuild } from "./verify-vdr";
 
 // UPG-006 and UPG-007: an upgrade proposal names the exact reviewed source it installs, and is only built after the
-// storage layout check passed and the implementation on chain is that source's build.
+// storage layout check passed against an upgrade-refs release, the proxy runs that release's build (so the layout
+// checked is the layout it has), and the new implementation on chain is this checkout's build.
 
 export const UPGRADEABLE = {
   KanonOrgRegistry: "contracts/v2/registries/KanonOrgRegistry.sol:KanonOrgRegistry",
@@ -28,6 +29,13 @@ export interface UpgradeRequest {
   commit: string;
   /** The Kanon resolver. The proxy must be it, or the info or a registry of a VDR registered in it. */
   resolver: string;
+  /** The release the layout check used. Required off the dev chains. */
+  ref?: UpgradeRef | null;
+}
+
+export interface UpgradeRef {
+  dir: string;
+  name: string;
 }
 
 export interface UpgradeProposal {
@@ -51,12 +59,45 @@ export function requireCleanCheckoutAt(commit: string): string {
   return sha;
 }
 
-/** Runs validate-upgrades-v2.sh. Off the dev chains it needs a committed upgrade-refs release to compare layouts with. */
-export function requireLayoutCheck(chainId: bigint): void {
-  if (!DEV_CHAIN_IDS.includes(chainId) && !existsSync(join(ROOT, "upgrade-refs"))) {
+function compareVersions(a: string, b: string): number {
+  const pa = a.split(".");
+  const pb = b.split(".");
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const [x, y] = [pa[i] ?? "", pb[i] ?? ""];
+    const diff = /^\d+$/.test(x) && /^\d+$/.test(y) ? Number(x) - Number(y) : x.localeCompare(y);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/** The release validate-upgrades-v2.sh compares with: KANON_UPGRADE_REF, else the highest version under the refs dir. */
+export function resolveUpgradeRef(): UpgradeRef | null {
+  const dir = resolve(ROOT, process.env.KANON_UPGRADE_REFS_DIR ?? "upgrade-refs");
+  const named = process.env.KANON_UPGRADE_REF ?? "";
+  if (named !== "") {
+    if (!existsSync(join(dir, named))) throw new Error(`no build-info at ${join(dir, named)}`);
+    return { dir, name: named };
+  }
+  if (!existsSync(dir)) return null;
+  const releases = readdirSync(dir, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort(compareVersions);
+  return releases.length === 0 ? null : { dir, name: releases[releases.length - 1] };
+}
+
+/**
+ * Runs validate-upgrades-v2.sh against the release resolveUpgradeRef picks, passed to it explicitly so both use the
+ * same one. Off the dev chains it needs a committed upgrade-refs release. Returns that release.
+ */
+export function requireLayoutCheck(chainId: bigint): UpgradeRef | null {
+  const ref = resolveUpgradeRef();
+  if (ref === null && !DEV_CHAIN_IDS.includes(chainId)) {
     throw new Error("no upgrade-refs/<release>/ to compare storage layouts with, commit the deployed release's build-info first");
   }
-  execFileSync("sh", ["scripts/validate-upgrades-v2.sh"], { cwd: ROOT, stdio: "inherit" });
+  const env = ref === null ? process.env : { ...process.env, KANON_UPGRADE_REFS_DIR: ref.dir, KANON_UPGRADE_REF: ref.name };
+  execFileSync("sh", ["scripts/validate-upgrades-v2.sh"], { cwd: ROOT, stdio: "inherit", env });
+  return ref;
 }
 
 const VDR_REGISTRIES = {
@@ -106,16 +147,27 @@ export async function buildUpgradeProposal(r: UpgradeRequest): Promise<UpgradePr
   if (role.contract !== r.contract) throw new Error(`${proxy} is the ${role.label}, a ${role.contract}, not a ${r.contract}`);
   const current = await implementationOf(proxy);
   if (current === null) throw new Error(`${proxy} has no ERC-1967 implementation`);
+  const ref = r.ref ?? null;
+  if (ref === null) {
+    const chainId = (await ethers.provider.getNetwork()).chainId;
+    if (!DEV_CHAIN_IDS.includes(chainId)) throw new Error(`chain ${chainId} needs the upgrade-refs release the layout check used`);
+  } else if (!(await runsBuild(current, fqn, join(ref.dir, ref.name)))) {
+    throw new Error(
+      `${proxy} runs ${current}, which is not the ${fqn} build in upgrade-refs/${ref.name}. ` +
+        "Commit that release's build-info or set KANON_UPGRADE_REF to the deployed release",
+    );
+  }
   const buildInfo = await hre.artifacts.getBuildInfo(fqn);
   if (buildInfo === undefined) throw new Error(`no build info for ${fqn}, run npx hardhat compile`);
   const iface = (await ethers.getContractFactory(r.contract)).interface;
+  const checked = ref === null ? "" : `, layout checked against upgrade-refs/${ref.name}`;
   return {
     targets: [proxy],
     values: [0n],
     calldatas: [iface.encodeFunctionData("upgradeToAndCall", [implementation, "0x"])],
     description:
       `Upgrade ${r.contract} (${role.label}) ${proxy} from ${current} to ${implementation} ` +
-      `(commit ${r.commit}, build-info ${buildInfo.id})`,
+      `(commit ${r.commit}, build-info ${buildInfo.id}${checked})`,
   };
 }
 
@@ -132,8 +184,8 @@ async function main(): Promise<void> {
   }
   const sha = requireCleanCheckoutAt(commit);
   await hre.run("compile", { quiet: true });
-  requireLayoutCheck((await ethers.provider.getNetwork()).chainId);
-  const proposal = await buildUpgradeProposal({ contract, proxy, implementation, commit: sha, resolver });
+  const ref = requireLayoutCheck((await ethers.provider.getNetwork()).chainId);
+  const proposal = await buildUpgradeProposal({ contract, proxy, implementation, commit: sha, resolver, ref });
   console.log(JSON.stringify({ ...proposal, values: proposal.values.map(String) }, null, 2));
 
   if (process.env.KANON_PROPOSE !== "1") return;
