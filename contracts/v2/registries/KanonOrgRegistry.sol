@@ -133,6 +133,7 @@ contract KanonOrgRegistry is KanonRegistryBase, IKanonOrgRegistry {
         } else {
             revert MemberNotFound(orgId, member);
         }
+        _dropOffer(s, orgId, member);
     }
 
     function leaveOrg() external whenNotPaused {
@@ -142,6 +143,7 @@ contract KanonOrgRegistry is KanonRegistryBase, IKanonOrgRegistry {
         if (s.orgs[orgId].admin == msg.sender) revert AdminCannotLeave(orgId);
         delete s.orgOf[msg.sender];
         emit MemberRemoved(orgId, msg.sender);
+        _dropOffer(s, orgId, msg.sender);
     }
 
     function getOrg(bytes16 orgId) external view returns (Org memory) {
@@ -224,6 +226,13 @@ contract KanonOrgRegistry is KanonRegistryBase, IKanonOrgRegistry {
         uint64 epoch = ++s.inviteEpoch[orgId];
         delete s.pendingAdmin[orgId];
         emit PendingCleared(orgId, epoch);
+    }
+
+    /// ORG-010: an account cut off from the org must not keep a way back in as admin.
+    function _dropOffer(OrgStorage storage s, bytes16 orgId, address account) private {
+        if (s.pendingAdmin[orgId] != account) return;
+        delete s.pendingAdmin[orgId];
+        emit AdminTransferCancelled(orgId, account);
     }
 
     function _invited(OrgStorage storage s, bytes16 orgId, address account) private view returns (bool) {

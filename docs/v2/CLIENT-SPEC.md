@@ -121,6 +121,7 @@ Failures use the VER-001 mode (reject by default, warn for tests only). There is
 - `transferAdmin(org, newAdmin)` only offers the admin role. The new account takes it with `acceptAdmin(org)`, and the admin can withdraw the offer with `cancelAdminTransfer(org)`. `pendingAdminOf(org)` reads the offer.
 - `addMember`, `acceptMembership`, `transferAdmin` and `acceptAdmin` need the org `PENDING` or `APPROVED`. `removeMember` and `leaveOrg` work in any status.
 - Every admin change (`acceptAdmin`, governance `replaceAdmin`) and every org status other than `APPROVED` drops all pending invites and the admin offer (`PendingCleared`). `isInvited` is true only for a live invite.
+- `removeMember` and `leaveOrg` also drop the admin offer when it names that account (`AdminTransferCancelled`), so a removed or departed member can't take the org with `acceptAdmin` (ORG-010).
 
 ## What v2 removes
 

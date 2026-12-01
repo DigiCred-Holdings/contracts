@@ -380,6 +380,57 @@ describe("KanonOrgRegistry", function () {
       expect(await orgs.isAdmin(orgId, others[3].address)).to.equal(true);
     });
 
+    it("ORG-010: removing a member or an invite drops that account's admin offer", async function () {
+      const { orgs, others } = reg;
+      const orgId = await registerOrg(reg, others[0]);
+      const admin = orgs.connect(others[0]);
+      await addMember(reg, others[0], orgId, others[1]);
+      await admin.transferAdmin(orgId, others[1].address);
+      await expect(admin.removeMember(orgId, others[1].address))
+        .to.emit(orgs, "AdminTransferCancelled")
+        .withArgs(orgId, others[1].address);
+      expect(await orgs.pendingAdminOf(orgId)).to.equal(ethers.ZeroAddress);
+      await expect(orgs.connect(others[1]).acceptAdmin(orgId))
+        .to.be.revertedWithCustomError(orgs, "NotPendingAdmin")
+        .withArgs(orgId, others[1].address);
+      expect(await orgs.isAdmin(orgId, others[0].address)).to.equal(true);
+      expect(await orgs.isMember(orgId, others[0].address)).to.equal(true);
+
+      await admin.addMember(orgId, others[2].address);
+      await admin.transferAdmin(orgId, others[2].address);
+      await expect(admin.removeMember(orgId, others[2].address))
+        .to.emit(orgs, "AdminTransferCancelled")
+        .withArgs(orgId, others[2].address);
+      await expect(orgs.connect(others[2]).acceptAdmin(orgId)).to.be.revertedWithCustomError(orgs, "NotPendingAdmin");
+    });
+
+    it("ORG-010: a member who leaves loses its admin offer", async function () {
+      const { orgs, others } = reg;
+      const orgId = await registerOrg(reg, others[0]);
+      await addMember(reg, others[0], orgId, others[1]);
+      await orgs.connect(others[0]).transferAdmin(orgId, others[1].address);
+      await expect(orgs.connect(others[1]).leaveOrg())
+        .to.emit(orgs, "AdminTransferCancelled")
+        .withArgs(orgId, others[1].address);
+      expect(await orgs.pendingAdminOf(orgId)).to.equal(ethers.ZeroAddress);
+      await expect(orgs.connect(others[1]).acceptAdmin(orgId)).to.be.revertedWithCustomError(orgs, "NotPendingAdmin");
+      expect(await orgs.isAdmin(orgId, others[0].address)).to.equal(true);
+      expect(await orgs.isMember(orgId, others[0].address)).to.equal(true);
+    });
+
+    it("removing or losing another member keeps an offer to someone else", async function () {
+      const { orgs, others } = reg;
+      const orgId = await registerOrg(reg, others[0]);
+      const admin = orgs.connect(others[0]);
+      await addMember(reg, others[0], orgId, others[1]);
+      await addMember(reg, others[0], orgId, others[2]);
+      await admin.transferAdmin(orgId, others[3].address);
+      await expect(admin.removeMember(orgId, others[1].address)).to.not.emit(orgs, "AdminTransferCancelled");
+      await expect(orgs.connect(others[2]).leaveOrg()).to.not.emit(orgs, "AdminTransferCancelled");
+      expect(await orgs.pendingAdminOf(orgId)).to.equal(others[3].address);
+      await expect(orgs.connect(others[3]).acceptAdmin(orgId)).to.emit(orgs, "OrgAdminChanged");
+    });
+
     it("a queued governance registerOrg and replaceAdmin still execute after a hostile transferAdmin", async function () {
       const { orgs, roles, others } = reg;
       const [attacker, victim, rescue, admin2] = others;
