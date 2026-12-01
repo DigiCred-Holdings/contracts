@@ -13,6 +13,7 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
         mapping(bytes32 => Schema) schemas;
         mapping(bytes32 => mapping(bytes16 => Grant)) grants;
         mapping(bytes32 => mapping(bytes16 => bool)) grantSuspendedByGovernance;
+        mapping(bytes32 => bool) suspendedFromArchived;
     }
 
     // keccak256(abi.encode(uint256(keccak256("kanon.v2.KanonSchemaRegistry")) - 1)) & ~bytes32(uint256(0xff))
@@ -68,7 +69,9 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
         KanonTypes.Status from = schema.status;
         // an owner admin may only archive an APPROVED schema, never lift a governance SUSPENDED
         if (!byGovernance && from != KanonTypes.Status.APPROVED) revert KanonTypes.InvalidTransition(from, to);
-        KanonTypes.requireTransition(from, to, byGovernance);
+        bytes32 k = KanonTypes.key(ownerOrgId, schemaId);
+        KanonTypes.requireRecordTransition(from, to, byGovernance, s.suspendedFromArchived[k]);
+        s.suspendedFromArchived[k] = from == KanonTypes.Status.ARCHIVED && to == KanonTypes.Status.SUSPENDED;
         schema.status = to;
         schema.changedAt = uint64(block.timestamp);
         emit SchemaStatusChanged(ownerOrgId, schemaId, from, to);

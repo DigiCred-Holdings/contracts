@@ -16,6 +16,7 @@ contract KanonCredDefRegistry is KanonRegistryBase, IKanonCredDefRegistry {
         mapping(bytes32 => CredDef) credDefs;
         IKanonDidRegistry dids;
         mapping(bytes32 => bytes16) credDefOfRevReg;
+        mapping(bytes32 => bool) suspendedFromArchived;
     }
 
     // keccak256(abi.encode(uint256(keccak256("kanon.v2.KanonCredDefRegistry")) - 1)) & ~bytes32(uint256(0xff))
@@ -93,7 +94,9 @@ contract KanonCredDefRegistry is KanonRegistryBase, IKanonCredDefRegistry {
         KanonTypes.Status from = cd.status;
         // an admin may only archive an APPROVED cred def, never lift a governance SUSPENDED
         if (!byGovernance && from != KanonTypes.Status.APPROVED) revert KanonTypes.InvalidTransition(from, to);
-        KanonTypes.requireTransition(from, to, byGovernance);
+        bytes32 k = KanonTypes.key(issuerOrgId, credDefId);
+        KanonTypes.requireRecordTransition(from, to, byGovernance, s.suspendedFromArchived[k]);
+        s.suspendedFromArchived[k] = from == KanonTypes.Status.ARCHIVED && to == KanonTypes.Status.SUSPENDED;
         cd.status = to;
         cd.changedAt = uint64(block.timestamp);
         emit CredDefStatusChanged(issuerOrgId, credDefId, from, to);

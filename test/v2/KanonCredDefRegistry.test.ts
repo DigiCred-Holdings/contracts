@@ -571,11 +571,70 @@ describe("KanonCredDefRegistry", function () {
       }
       const other = await credDef();
       await credDefs.connect(issuerAdmin).setCredDefStatus(issuerOrg, other, Status.ARCHIVED);
-      for (const to of [Status.APPROVED, Status.SUSPENDED]) {
-        await expect(credDefs.connect(roles.governance).setCredDefStatus(issuerOrg, other, to))
-          .to.be.revertedWithCustomError(credDefs, "InvalidTransition")
-          .withArgs(Status.ARCHIVED, to);
-      }
+      await expect(credDefs.connect(roles.governance).setCredDefStatus(issuerOrg, other, Status.APPROVED))
+        .to.be.revertedWithCustomError(credDefs, "InvalidTransition")
+        .withArgs(Status.ARCHIVED, Status.APPROVED);
+    });
+
+    it("AUTH-006: a governance suspension still lands after the admin archives first, and lifts back to ARCHIVED only", async function () {
+      const { credDefs, roles } = reg;
+      const id = await credDef();
+      const gov = credDefs.connect(roles.governance);
+      await credDefs.connect(issuerAdmin).setCredDefStatus(issuerOrg, id, Status.ARCHIVED);
+      expect((await credDefs.authorization(issuerOrg, id)).authorized).to.equal(true);
+      await expect(credDefs.connect(issuerAdmin).setCredDefStatus(issuerOrg, id, Status.SUSPENDED))
+        .to.be.revertedWithCustomError(credDefs, "NotAuthorized")
+        .withArgs(issuerAdmin.address);
+
+      await expect(gov.setCredDefStatus(issuerOrg, id, Status.SUSPENDED))
+        .to.emit(credDefs, "CredDefStatusChanged")
+        .withArgs(issuerOrg, id, Status.ARCHIVED, Status.SUSPENDED);
+      let a = await credDefs.authorization(issuerOrg, id);
+      expect(a.credDef).to.equal(Status.SUSPENDED);
+      expect(a.authorized).to.equal(false);
+      await expect(credDefs.connect(issuerAdmin).setCredDefStatus(issuerOrg, id, Status.ARCHIVED))
+        .to.be.revertedWithCustomError(credDefs, "InvalidTransition")
+        .withArgs(Status.SUSPENDED, Status.ARCHIVED);
+      await expect(gov.setCredDefStatus(issuerOrg, id, Status.APPROVED))
+        .to.be.revertedWithCustomError(credDefs, "InvalidTransition")
+        .withArgs(Status.SUSPENDED, Status.APPROVED);
+
+      await expect(gov.setCredDefStatus(issuerOrg, id, Status.ARCHIVED))
+        .to.emit(credDefs, "CredDefStatusChanged")
+        .withArgs(issuerOrg, id, Status.SUSPENDED, Status.ARCHIVED);
+      a = await credDefs.authorization(issuerOrg, id);
+      expect(a.credDef).to.equal(Status.ARCHIVED);
+      expect(a.authorized).to.equal(true);
+
+      await gov.setCredDefStatus(issuerOrg, id, Status.SUSPENDED);
+      await gov.setCredDefStatus(issuerOrg, id, Status.REVOKED);
+      expect((await credDefs.authorization(issuerOrg, id)).authorized).to.equal(false);
+
+      const plain = await credDef();
+      await gov.setCredDefStatus(issuerOrg, plain, Status.SUSPENDED);
+      await gov.setCredDefStatus(issuerOrg, plain, Status.ARCHIVED);
+      await gov.setCredDefStatus(issuerOrg, plain, Status.SUSPENDED);
+      await gov.setCredDefStatus(issuerOrg, plain, Status.ARCHIVED);
+      const lifted = await credDef();
+      await gov.setCredDefStatus(issuerOrg, lifted, Status.SUSPENDED);
+      await expect(gov.setCredDefStatus(issuerOrg, lifted, Status.APPROVED))
+        .to.emit(credDefs, "CredDefStatusChanged")
+        .withArgs(issuerOrg, lifted, Status.SUSPENDED, Status.APPROVED);
+    });
+
+    it("AUTH-006: a governance suspension of an ORG_OWNED schema still lands after its owner archives it", async function () {
+      const { credDefs, schemas, roles } = reg;
+      const id = await credDef(issuerOrg, ownSchemaId);
+      await schemas.connect(issuerAdmin).setSchemaStatus(issuerOrg, ownSchemaId, Status.ARCHIVED);
+      expect((await credDefs.authorization(issuerOrg, id)).authorized).to.equal(true);
+      await schemas.connect(roles.governance).setSchemaStatus(issuerOrg, ownSchemaId, Status.SUSPENDED);
+      let a = await credDefs.authorization(issuerOrg, id);
+      expect(a.schema).to.equal(Status.SUSPENDED);
+      expect(a.authorized).to.equal(false);
+      await schemas.connect(roles.governance).setSchemaStatus(issuerOrg, ownSchemaId, Status.ARCHIVED);
+      a = await credDefs.authorization(issuerOrg, id);
+      expect(a.schema).to.equal(Status.ARCHIVED);
+      expect(a.authorized).to.equal(true);
     });
 
     it("needs an existing cred def", async function () {

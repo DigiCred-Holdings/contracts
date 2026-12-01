@@ -17,7 +17,8 @@ library KanonTypes {
     /// PENDING -> APPROVED (requirements section 9.3 has no reject step yet, DD-023)
     /// APPROVED -> SUSPENDED | REVOKED | ARCHIVED
     /// SUSPENDED -> APPROVED | REVOKED | ARCHIVED
-    /// REVOKED is final. ARCHIVED is final except that governance may still move it to REVOKED.
+    /// REVOKED is final. ARCHIVED is final except that governance may still move it to REVOKED, and for a cred def or
+    /// schema also to SUSPENDED (requireRecordTransition).
     function canTransition(Status from, Status to) internal pure returns (bool) {
         if (from == Status.PENDING) return to == Status.APPROVED;
         if (from == Status.APPROVED) return to == Status.SUSPENDED || to == Status.REVOKED || to == Status.ARCHIVED;
@@ -32,6 +33,14 @@ library KanonTypes {
     function requireTransition(Status from, Status to, bool byGovernance) internal pure {
         if (byGovernance && from == Status.ARCHIVED && to == Status.REVOKED) return;
         requireTransition(from, to);
+    }
+
+    /// Cred defs and schemas (AUTH-006): governance may suspend an ARCHIVED record, so an admin who archives first can't
+    /// dodge a queued suspension, and lifting that suspension returns it to ARCHIVED, never APPROVED.
+    function requireRecordTransition(Status from, Status to, bool byGovernance, bool suspendedFromArchived) internal pure {
+        if (byGovernance && from == Status.ARCHIVED && to == Status.SUSPENDED) return;
+        if (suspendedFromArchived && to == Status.APPROVED) revert InvalidTransition(from, to);
+        requireTransition(from, to, byGovernance);
     }
 
     /// ARCHIVED stops new use but keeps past credentials valid, so it still counts for verification.

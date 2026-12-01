@@ -291,6 +291,34 @@ describe("KanonSchemaRegistry", function () {
         .withArgs(ownerOrg, id, Status.ARCHIVED, Status.REVOKED);
     });
 
+    it("AUTH-006: governance suspends a schema its owner archived, and lifts it back to ARCHIVED only", async function () {
+      const { schemas, roles } = reg;
+      const id = await orgSchema();
+      const gov = schemas.connect(roles.governance);
+      await schemas.connect(ownerAdmin).setSchemaStatus(ownerOrg, id, Status.ARCHIVED);
+      await expect(schemas.connect(ownerAdmin).setSchemaStatus(ownerOrg, id, Status.SUSPENDED))
+        .to.be.revertedWithCustomError(schemas, "NotAuthorized")
+        .withArgs(ownerAdmin.address);
+      await expect(gov.setSchemaStatus(ownerOrg, id, Status.SUSPENDED))
+        .to.emit(schemas, "SchemaStatusChanged")
+        .withArgs(ownerOrg, id, Status.ARCHIVED, Status.SUSPENDED);
+      await expect(schemas.connect(ownerAdmin).setSchemaStatus(ownerOrg, id, Status.ARCHIVED))
+        .to.be.revertedWithCustomError(schemas, "InvalidTransition")
+        .withArgs(Status.SUSPENDED, Status.ARCHIVED);
+      await expect(gov.setSchemaStatus(ownerOrg, id, Status.APPROVED))
+        .to.be.revertedWithCustomError(schemas, "InvalidTransition")
+        .withArgs(Status.SUSPENDED, Status.APPROVED);
+      await expect(gov.setSchemaStatus(ownerOrg, id, Status.ARCHIVED))
+        .to.emit(schemas, "SchemaStatusChanged")
+        .withArgs(ownerOrg, id, Status.SUSPENDED, Status.ARCHIVED);
+
+      const lifted = await orgSchema();
+      await gov.setSchemaStatus(ownerOrg, lifted, Status.SUSPENDED);
+      await expect(gov.setSchemaStatus(ownerOrg, lifted, Status.APPROVED))
+        .to.emit(schemas, "SchemaStatusChanged")
+        .withArgs(ownerOrg, lifted, Status.SUSPENDED, Status.APPROVED);
+    });
+
     it("needs an existing schema", async function () {
       const missing = uuidV4();
       await expect(reg.schemas.connect(reg.roles.governance).setSchemaStatus(ownerOrg, missing, Status.ARCHIVED))
