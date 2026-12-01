@@ -122,7 +122,8 @@ contract KanonGovernor is
         super._updateQuorumNumerator(newQuorumNumerator);
     }
 
-    function updateTimelock(TimelockController newTimelock) public override onlyGovernance {
+    /// onlyGovernance comes from the parent. Repeating it here pops the governance call twice and always reverts.
+    function updateTimelock(TimelockController newTimelock) public override {
         if (address(newTimelock).code.length == 0) revert GovernorTimelockWithoutCode(address(newTimelock));
         if (!newTimelock.hasRole(newTimelock.PROPOSER_ROLE(), address(this))) revert GovernorTimelockNotProposer(address(newTimelock));
         super.updateTimelock(newTimelock);

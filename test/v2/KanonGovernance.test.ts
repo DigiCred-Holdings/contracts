@@ -393,6 +393,23 @@ describe("v2 Kanon governance", () => {
     );
   });
 
+  it("a passed proposal moves the Governor to a new timelock, and the next proposal runs through it", async () => {
+    const { kanon, members } = await loadFixture(kanonFixture);
+    const voters = members.slice(0, 3);
+    const governor = await kanon.governor.getAddress();
+    const next = await ethers.deployContract("KanonTimelock", [60, [governor], [ethers.ZeroAddress], ethers.ZeroAddress]);
+    const nextAddr = await next.getAddress();
+    const move = kanon.governor.interface.encodeFunctionData("updateTimelock", [nextAddr]);
+    await proposeAndExecute(kanon.governor, [governor], [0n], [move], "Move to a new timelock", voters);
+    expect(await kanon.governor.timelock()).to.equal(nextAddr);
+
+    const delay = kanon.governor.interface.encodeFunctionData("setVotingDelay", [3n]);
+    await proposeAndExecute(kanon.governor, [governor], [0n], [delay], "Voting delay through the new timelock", voters);
+    expect(await kanon.governor.votingDelay()).to.equal(3n);
+    expect(await next.queryFilter(next.filters.CallExecuted())).to.have.length(1);
+    await expect(kanon.governor.connect(members[0]).updateTimelock(nextAddr)).to.be.revertedWithCustomError(kanon.governor, "GovernorOnlyExecutor");
+  });
+
   it("a passed proposal can't freeze the Governor through its settings, the timelock delay or the last proposer or executor", async () => {
     const { kanon, members } = await loadFixture(kanonFixture);
     const voters = members.slice(0, 3);
