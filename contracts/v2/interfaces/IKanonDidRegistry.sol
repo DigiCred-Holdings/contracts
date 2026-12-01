@@ -74,7 +74,7 @@ interface IKanonDidRegistry {
     /// didApprovalRequired is true, otherwise APPROVED.
     function registerDid(bytes16 orgId, DidDocument calldata doc) external;
 
-    /// Org admin only, for key rotation. The DID must be PENDING or APPROVED and the org APPROVED.
+    /// Org admin only, for key rotation. The DID must be PENDING or APPROVED and the org APPROVED or SUSPENDED.
     function updateDid(bytes16 orgId, DidDocument calldata doc) external;
 
     /// GOVERNANCE_ROLE. Follows KanonTypes.canTransition, and may also move an ARCHIVED DID to REVOKED.

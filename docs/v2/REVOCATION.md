@@ -16,7 +16,7 @@ Scheme name: KNR-2, Kanon non-revocation v2. It is a hardened rebuild of Vinay's
 - Issuers can revoke in any org or cred def status, and while the contracts are paused (Dave: suspended or archived issuers must still revoke). An org that is not APPROVED can't insert leaves, so a SUSPENDED or ARCHIVED district keeps revoking but issues no new revocable credentials, and its past credentials keep verifying (Dave, 30 Nov 2026). The district is the org, so a closed school changes nothing on chain. Wallets only read RPC.
 - Mode A, v1 Mode B contracts, `kanonCredId`, `kanonZkSig`, the issuer BabyJubjub key and the EdDSA check are gone.
 
-Measured in scratch for this spec (`/private/tmp/claude-501/-Users-tarunvadde-Development-DigiCred-worktrees-sectors-15/920f88fb-a6f2-4ff7-832e-ccf3ea9b4726/scratchpad/rev-design/final`): the circuit in section 4 compiles to 9,694 constraints and 9,731 wires (circom2 0.2.23, `--O2`), with 6 public and 66 private inputs, so it fits a 2^14 ptau. The dev zkey is 8.67 MB and the wasm 6.81 MB. Node proves in 316 to 445 ms on this Mac. Using A's link secret on B's leaf fails at witness generation, and changing the public salt makes `groth16.verify` return false. Gas numbers in section 2 come from the KNR-2 scratch bench (`rev-design/security/hh`) with a linked PoseidonT4 and must be re-measured with the deployed hasher (section 10, step 2).
+Measured with `bash circom/v2/build.sh` (see `circom/v2/manifest.json`): the circuit in section 4 compiles to 9,694 constraints and 9,731 wires (circom2 0.2.23, `--O2`), with 6 public and 66 private inputs, so it fits a 2^14 ptau. The dev zkey is 8.67 MB and the wasm 6.81 MB. snarkjs 0.7.6 under Node proves in 316 to 445 ms on an Apple silicon dev laptop. Using A's link secret on B's leaf fails at witness generation, and changing the public salt makes `groth16.verify` return false (`npm run test:circuit`). The gas table in section 2 was an early bench with a linked PoseidonT4. The deployed hasher is checked by the `gas` tests in `test/v2/KanonRevocationRegistry.test.ts` (`KANON_GAS_LOG=1` prints the numbers).
 
 ## 2. On-chain contracts
 
@@ -236,7 +236,7 @@ Rules:
 - Not pause gated: `revoke` and all views. Pause gated: `insertLeaves`. That is the single `whenNotPaused` modifier, so moving it is a one-line change (`pending Dave`).
 - Capacity is 2^24 = 16,777,216 leaves per cred def (final, Dave, 30 Nov 2026). Reaching it means a new cred def.
 
-Gas (KNR-2 scratch bench, hardhat Cancun, linked PoseidonT4, to re-measure with the deployed hasher):
+Gas (early bench, hardhat Cancun, linked PoseidonT4, see section 1 for the tests that measure the deployed hasher):
 
 | Operation | Gas |
 |---|---|
@@ -319,7 +319,7 @@ Breaking changes, flagged: the `CredDef` struct, `registerCredDef` signature, `C
 
 ## 4. Circuit
 
-File: `contracts/circom/v2/kanon_nonrev_v2.circom`. Template `KanonNonRevocationV2(depth = 24, nAttr = 16, nPred = 2)`. Source of truth: the scratch circuit at `rev-design/final/circuits/kanon_nonrev_v2.circom` (sha256 `788e604b4b230dcbd34004c9e3548ffd808990d5642362c8eb40e1cb7748aca5`), which is the KNR-2 scratch circuit plus the tag salt.
+File: `contracts/circom/v2/kanon_nonrev_v2.circom`. Template `KanonNonRevocationV2(depth = 24, nAttr = 16, nPred = 2)`. Source of truth: that file, sha256 `788e604b4b230dcbd34004c9e3548ffd808990d5642362c8eb40e1cb7748aca5` (`circomSha256` in `circom/v2/manifest.json`).
 
 Public inputs, declared in this order (snarkjs public signal order follows declaration order, and a test pins it):
 
