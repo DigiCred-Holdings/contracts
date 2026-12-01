@@ -1,5 +1,5 @@
 import hre, { ethers } from "hardhat";
-import { getAddress } from "ethers";
+import { ZeroAddress, getAddress } from "ethers";
 import { DEPLOY_ALLOWLIST_ADDRESS } from "./lib";
 
 const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
@@ -9,12 +9,13 @@ const PROXY_FQN = "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol:ERC196
 export interface AllowlistReport {
   problems: string[];
   deployers: string[];
+  owner: string;
 }
 
 export async function vetAllowlist(kanonTimelock: string, allowlist: string = DEPLOY_ALLOWLIST_ADDRESS): Promise<AllowlistReport> {
   const problems: string[] = [];
   const proxyCode = await ethers.provider.getCode(allowlist);
-  if (proxyCode === "0x") return { problems: [`no code at ${allowlist}`], deployers: [] };
+  if (proxyCode === "0x") return { problems: [`no code at ${allowlist}`], deployers: [], owner: ZeroAddress };
   if (proxyCode.toLowerCase() !== (await builtRuntime(PROXY_FQN)).toLowerCase()) {
     problems.push(`${allowlist}: proxy runtime is not the stock ${PROXY_FQN} build`);
   }
@@ -36,7 +37,7 @@ export async function vetAllowlist(kanonTimelock: string, allowlist: string = DE
   for (const d of deployers) {
     if (!(await contract.canDeploy(d))) problems.push(`${allowlist}: ${d} is listed but canDeploy is false`);
   }
-  return { problems, deployers };
+  return { problems, deployers, owner };
 }
 
 async function builtRuntime(fqn: string): Promise<string> {
@@ -49,7 +50,8 @@ async function builtRuntime(fqn: string): Promise<string> {
 async function main(): Promise<void> {
   const timelock = process.env.KANON_VET_KANON_TIMELOCK;
   if (timelock === undefined || timelock === "") throw new Error("set KANON_VET_KANON_TIMELOCK");
-  const { problems, deployers } = await vetAllowlist(timelock);
+  const { problems, deployers, owner } = await vetAllowlist(timelock);
+  console.log(`owner ${owner}`);
   for (const d of deployers) console.log(`deployer ${d}`);
   for (const problem of problems) console.log(`FAIL ${problem}`);
   if (problems.length > 0) process.exitCode = 1;

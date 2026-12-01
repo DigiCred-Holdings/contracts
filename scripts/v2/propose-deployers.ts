@@ -11,14 +11,23 @@ export interface AllowlistProposal {
   description: string;
 }
 
+/** What a new owner is, for the description. A timelock answers getMinDelay(). */
+async function describeOwner(owner: string): Promise<string> {
+  if ((await ethers.provider.getCode(owner)) === "0x") return "an account with no code";
+  const delay = await (await ethers.getContractAt("KanonTimelock", owner)).getMinDelay().catch(() => null);
+  return delay === null ? "a contract that is not a timelock" : `a timelock with a ${delay} s delay`;
+}
+
 /**
  * For "add" and "remove" `subjects` are deployer addresses. For "upgrade" it is the one new implementation, and for
- * "transfer-owner" the one new owner.
+ * "transfer-owner" the one new owner. The transfer is one step, so a mistyped owner loses the allowlist for good:
+ * an owner with no code needs `allowEoaOwner`.
  */
 export async function buildAllowlistProposal(
   action: AllowlistAction,
   subjects: string[],
   allowlist: string = DEPLOY_ALLOWLIST_ADDRESS,
+  allowEoaOwner = false,
 ): Promise<AllowlistProposal> {
   if (subjects.length === 0) throw new Error("no addresses given");
   for (const a of subjects) if (!isAddress(a)) throw new Error(`not an address: ${a}`);
@@ -37,8 +46,12 @@ export async function buildAllowlistProposal(
   } else if (action === "transfer-owner") {
     if (addresses.length !== 1) throw new Error("transfer-owner takes exactly one new owner address");
     if (addresses[0] === ZeroAddress) throw new Error("transfer-owner refuses the zero address");
+    if (addresses[0] === getAddress(allowlist)) throw new Error("transfer-owner refuses the allowlist itself");
+    if (!allowEoaOwner && (await ethers.provider.getCode(addresses[0])) === "0x") {
+      throw new Error(`no code at ${addresses[0]}, set KANON_ALLOWLIST_ALLOW_EOA=1 to hand the allowlist to an externally owned account`);
+    }
     calldatas = [iface.encodeFunctionData("transferOwnership", [addresses[0]])];
-    description = `Transfer deploy allowlist ownership to ${addresses[0]}`;
+    description = `Transfer deploy allowlist ownership to ${addresses[0]} (${await describeOwner(addresses[0])})`;
   } else {
     const fn = action === "add" ? "addDeployer" : "removeDeployer";
     calldatas = addresses.map((a) => iface.encodeFunctionData(fn, [a]));
@@ -55,7 +68,7 @@ async function main(): Promise<void> {
       "set KANON_ALLOWLIST_ACTION to add, remove, upgrade or transfer-owner, and KANON_ALLOWLIST_ADDRESSES to a comma list",
     );
   }
-  const proposal = await buildAllowlistProposal(action, subjects);
+  const proposal = await buildAllowlistProposal(action, subjects, DEPLOY_ALLOWLIST_ADDRESS, process.env.KANON_ALLOWLIST_ALLOW_EOA === "1");
   console.log(JSON.stringify({ ...proposal, values: proposal.values.map(String) }, null, 2));
 
   const governorAddress = process.env.KANON_GOVERNOR;
