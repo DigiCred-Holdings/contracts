@@ -11,7 +11,7 @@ Every change below is a governance proposal. Kanon proposals go through the Kano
 | After bootstrap, after removing the bootstrap deployer, after any Kanon role or allowlist change | `scripts/v2/verify-kanon.ts` (`KANON_VET_RESOLVER`, `KANON_VET_KANON_TIMELOCK`, `KANON_VET_PAUSER`) |
 | Before voting on `registerVdr`, `setRegistries` or `setGovernance` | `scripts/v2/verify-vdr.ts` (adds `KANON_VET_INFO` and the VDR pauser, and runs the Kanon check first) |
 | Before voting on an allowlist upgrade | `scripts/v2/verify-allowlist.ts` against a build of the new implementation |
-| Before proposing a registry, resolver or info upgrade | `scripts/v2/propose-upgrade.ts` |
+| Before proposing a registry, resolver or info upgrade | `scripts/v2/propose-upgrade.ts` (`KANON_UPGRADE_RESOLVER` is the Kanon resolver, and the proxy must be it or the info or a registry of a VDR registered in it) |
 
 `verify-kanon.ts` and `verify-vdr.ts` print every past upgrade of the resolver, info and registry proxies that a Kanon proposal executed (`upgraded to <implementation> by a Kanon proposal in tx <hash>`). Match each line with its proposal. Any other implementation change fails the check.
 
