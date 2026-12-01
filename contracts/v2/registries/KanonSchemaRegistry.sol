@@ -102,7 +102,10 @@ contract KanonSchemaRegistry is KanonRegistryBase, IKanonSchemaRegistry {
             if (!byGovernance && to == KanonTypes.Status.APPROVED && suspendedByGovernance) {
                 revert KanonTypes.InvalidTransition(from, to);
             }
-            KanonTypes.requireTransition(from, to);
+            // governance takes over an owner suspension, so the owner can no longer lift it
+            bool takeover = byGovernance && from == KanonTypes.Status.SUSPENDED && to == KanonTypes.Status.SUSPENDED
+                && !suspendedByGovernance;
+            if (!takeover) KanonTypes.requireTransition(from, to);
         }
         s.grantSuspendedByGovernance[k][granteeOrgId] = byGovernance && to == KanonTypes.Status.SUSPENDED;
         grant.status = to;

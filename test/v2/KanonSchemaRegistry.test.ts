@@ -460,6 +460,36 @@ describe("KanonSchemaRegistry", function () {
         .withArgs(ownerOrg, id, granteeOrg, Status.SUSPENDED, Status.REVOKED, ownerAdmin.address);
     });
 
+    it("governance takes over a grant suspension the owner placed, so the owner can no longer lift it", async function () {
+      const { schemas, roles } = reg;
+      const id = await orgSchema();
+      const owner = schemas.connect(ownerAdmin);
+      const gov = schemas.connect(roles.governance);
+      await owner.setGrant(ownerOrg, id, granteeOrg, Status.APPROVED);
+      await owner.setGrant(ownerOrg, id, granteeOrg, Status.SUSPENDED);
+      await expect(owner.setGrant(ownerOrg, id, granteeOrg, Status.SUSPENDED))
+        .to.be.revertedWithCustomError(schemas, "InvalidTransition")
+        .withArgs(Status.SUSPENDED, Status.SUSPENDED);
+
+      await expect(gov.setGrant(ownerOrg, id, granteeOrg, Status.SUSPENDED))
+        .to.emit(schemas, "GrantChanged")
+        .withArgs(ownerOrg, id, granteeOrg, Status.SUSPENDED, Status.SUSPENDED, roles.governance.address);
+      await expect(gov.setGrant(ownerOrg, id, granteeOrg, Status.SUSPENDED))
+        .to.be.revertedWithCustomError(schemas, "InvalidTransition")
+        .withArgs(Status.SUSPENDED, Status.SUSPENDED);
+      await expect(owner.setGrant(ownerOrg, id, granteeOrg, Status.APPROVED))
+        .to.be.revertedWithCustomError(schemas, "InvalidTransition")
+        .withArgs(Status.SUSPENDED, Status.APPROVED);
+      expect(await schemas.grantStatusOf(ownerOrg, id, granteeOrg)).to.equal(Status.SUSPENDED);
+
+      await gov.setGrant(ownerOrg, id, granteeOrg, Status.APPROVED);
+      await owner.setGrant(ownerOrg, id, granteeOrg, Status.SUSPENDED);
+      await gov.setGrant(ownerOrg, id, granteeOrg, Status.SUSPENDED);
+      await expect(owner.setGrant(ownerOrg, id, granteeOrg, Status.REVOKED))
+        .to.emit(schemas, "GrantChanged")
+        .withArgs(ownerOrg, id, granteeOrg, Status.SUSPENDED, Status.REVOKED, ownerAdmin.address);
+    });
+
     it("grantedBy follows the latest change", async function () {
       const { schemas, roles } = reg;
       const id = await orgSchema();
