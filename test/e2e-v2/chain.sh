@@ -6,13 +6,13 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 KANON="$(cd "$HERE/../../.." && pwd)"
 GENESIS_REPO="${KANON_GENESIS_REPO:-$KANON/kanon-vdr-besu-genesis}"
+PLUGIN="$GENESIS_REPO/plugins/deploy-permissioning"
 WORK="${KANON_E2E_WORK:?set KANON_E2E_WORK to an empty scratch directory}"
-IMAGE="${KANON_BESU_IMAGE:-hyperledger/besu:25.12.0}"
 PREFIX="${KANON_E2E_PREFIX:-kanon-v2-e2e}"
 PORT="${KANON_E2E_BESU_PORT:-8660}"
 BLOCK_SECONDS="${KANON_E2E_BLOCK_SECONDS:-5}"
 DEPLOYER=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
-JAR="$GENESIS_REPO/plugins/deploy-permissioning/build/libs/deploy-permissioning-plugin-0.1.0.jar"
+JAR="${KANON_PLUGIN_JAR:-$PLUGIN/build/libs/deploy-permissioning-plugin-0.1.0.jar}"
 W="$WORK/chain"
 
 rpc() {
@@ -21,16 +21,20 @@ rpc() {
 }
 
 up() {
-  [ -f "$JAR" ] || (cd "$GENESIS_REPO/plugins/deploy-permissioning" && ./gradlew test shadowJar)
-  "$GENESIS_REPO/genesis/check-v2-genesis.sh" "$GENESIS_REPO/dev/genesis/qbft-config.json"
+  # a plugin jar only works on the Besu version it was built for, so the image follows the genesis checkout
+  IMAGE="${KANON_BESU_IMAGE:-hyperledger/besu:$(sed -n 's/^besuPluginApiVersion=//p' "$PLUGIN/gradle.properties")}"
+  [ -n "${KANON_PLUGIN_JAR:-}" ] || [ "$JAR" -nt "$PLUGIN/gradle.properties" ] || (cd "$PLUGIN" && ./gradlew test shadowJar)
+  [ -f "$JAR" ] || { echo "no plugin jar at $JAR" >&2; exit 1; }
   rm -rf "$W" && mkdir -p "$W/data" "$W/plugins"
-  jq --argjson s "$BLOCK_SECONDS" '.genesis.config.qbft.blockperiodseconds = $s' \
+  # dev/genesis matches the live dev chain (London), the v2 contracts need Shanghai, Cancun and 100M gas
+  jq --argjson s "$BLOCK_SECONDS" '.genesis.config.qbft.blockperiodseconds = $s
+    | .genesis.config += {shanghaiTime: 0, cancunTime: 0} | .genesis.gasLimit = "0x5F5E100"' \
     "$GENESIS_REPO/dev/genesis/qbft-config.json" > "$W/qbft-config.json"
   echo "$DEPLOYER" > "$W/deployers.txt"
   QBFT_CONFIG="$W/qbft-config.json" SOLC_EVM_VERSION=cancun \
     "$GENESIS_REPO/genesis/contracts/build.sh" "$DEPLOYER" --deployers "$W/deployers.txt" > "$W/build.log"
   "$GENESIS_REPO/genesis/check-v2-genesis.sh" --built "$W/qbft-config.json"
-  # 25.12.0 writes the files, then exits 1 with "Output directory already exists"
+  # Besu writes the files, then exits 1 with "Output directory already exists"
   docker run --rm --name "$PREFIX-genconf" -v "$W":/gen "$IMAGE" operator generate-blockchain-config \
     --config-file=/gen/qbft-config.json --to=/gen/networkFiles --private-key-file-name=key > "$W/genconf.log" 2>&1 \
     || test -f "$W/networkFiles/genesis.json"

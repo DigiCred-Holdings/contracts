@@ -17,7 +17,7 @@ const config: HardhatUserConfig = {
         settings: {
           optimizer: { enabled: true, runs: 200 },
           viaIR: true,
-          // v2 targets the new genesis, which enables Shanghai and Cancun at block 0.
+          // v2 needs Shanghai and Cancun, which chain 55055 turns on at its fork time.
           evmVersion: "cancun",
         },
       },
@@ -46,6 +46,14 @@ const config: HardhatUserConfig = {
         mnemonic: process.env.KANON_DEV_MNEMONIC || "test test test test test test test test test test test junk",
         count: 5,
       },
+      timeout: 120_000,
+      gasPrice: 0,
+    },
+    // Writes go through a tunnel to a node (the write endpoint is off). Signer 0 is the first key: the deploy key, or a member key for propose-deployers.ts.
+    "kanon-55055": {
+      url: process.env.KANON_55055_RPC_URL || "http://127.0.0.1:18545",
+      chainId: 55055,
+      accounts: (process.env.KANON_55055_KEYS ?? "").split(",").map((k) => k.trim()).filter((k) => k !== ""),
       timeout: 120_000,
       gasPrice: 0,
     },

@@ -4,7 +4,7 @@ Runs `docs/v2/REVOCATION.md` section 11 step 6 on a real local Besu QBFT chain. 
 
 What it starts:
 
-- one Besu 25.12.0 QBFT validator from `kanon-vdr-besu-genesis` (`dev/genesis/qbft-config.json`, Shanghai and Cancun at 0, 5 s blocks, deploy permissioning plugin required, only Hardhat account 0 may deploy), container `kanon-v2-e2e-besu` on `127.0.0.1:8660`
+- one Besu QBFT validator from `kanon-vdr-besu-genesis` (Besu version from `besuPluginApiVersion` in its `plugins/deploy-permissioning/gradle.properties`, `chain.sh` turns on Shanghai and Cancun at 0 and a 100M gas limit on a copy of `dev/genesis/qbft-config.json`, 5 s blocks, deploy permissioning plugin required, only Hardhat account 0 may deploy), container `kanon-v2-e2e-besu` on `127.0.0.1:8660`
 - the v2 contracts through `scripts/v2/deploy-local.ts --network besu-dev-local` (Kanon governance registers the VDR in the resolver as part of it)
 - five ACA-Py 1.6 agents with the `did_kanon` plugin: `school-a`, `school-b`, `school-c` (issuers, one org each), `verifier` and `verifier-lag` (read only)
 - two JSON-RPC proxies (`credo-6/tests/e2e-v2/rpc-proxy.mjs`): `8662` serves a head 8 blocks old, `8663` passes through and can pin the head for one client path
@@ -20,7 +20,7 @@ export KANON_E2E_WORK=$(mktemp -d)       # logs, keys, wallets, deployment.json,
 PATH=/dir/with/solc-0.8.24:$PATH contracts/test/e2e-v2/run.sh
 ```
 
-Needs docker, `jq`, `cast`, `python3`, node 22, `npm install` in `contracts`, `pnpm install` in `credo-ts-kanon/packages/credo-6`, the dev circuit in `contracts/build/circom/v2` (`circom/v2/build.sh`), and the plugin JAR (built with gradle if missing). The run takes about 20 minutes, most of it governance proposals waiting for 5 s blocks.
+Needs docker, `jq`, `cast`, `python3`, node 22, `npm install` in `contracts`, `pnpm install` in `credo-ts-kanon/packages/credo-6`, the dev circuit in `contracts/build/circom/v2` (`circom/v2/build.sh`), and the plugin JAR. `chain.sh` builds it with gradle (needs JDK 25) when it is missing or older than `plugins/deploy-permissioning/gradle.properties` in the genesis checkout. Or set `KANON_PLUGIN_JAR` to a jar, and `KANON_BESU_IMAGE` too if that jar is for a different Besu version than the genesis checkout. The run takes about 20 minutes, most of it governance proposals waiting for 5 s blocks.
 
 Options: `KANON_E2E_REUSE_CHAIN=1` reuses a chain and `deployment.json` already in `KANON_E2E_WORK`, `KANON_E2E_KEEP_CHAIN=1` leaves the Besu container running, `KANON_E2E_BLOCK_SECONDS`, `KANON_E2E_LAG_BLOCKS`. `chain.sh down` removes the container.
 

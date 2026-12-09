@@ -248,7 +248,7 @@ Gas (early bench, hardhat Cancun, linked PoseidonT4, see section 1 for the tests
 | Groth16 `verifyProof`, 5 public inputs, as a tx | 242,442 (one more input adds about 6k) |
 | `chunk()` as `eth_call` | about 0.6M |
 
-The chain is zero gas with a 100M block limit and a 20 percent headroom rule (`ASSUMPTIONS.md`), so tests assert `MAX_INSERT` and `MAX_REVOKE` batches stay under 80M with the deployed hasher. If the external call overhead pushes `MAX_REVOKE = 32` over, lower the constant. Verifiers pay nothing because `verifyNonRevocation` is only used through `eth_call`.
+The chain is zero gas. Batch sizes are set so one transaction fits a 100M gas budget with 20 percent headroom (`ASSUMPTIONS.md`), not the 55055 block limit, which is higher. So tests assert `MAX_INSERT` and `MAX_REVOKE` batches stay under 80M with the deployed hasher. If the external call overhead pushes `MAX_REVOKE = 32` over, lower the constant. Verifiers pay nothing because `verifyNonRevocation` is only used through `eth_call`.
 
 ## 3. How the cred def points to the registry
 
@@ -368,7 +368,7 @@ Local dev (`contracts/circom/v2/build.sh`, labelled dev everywhere):
 2. `snarkjs powersoftau new bn128 14`, one `contribute` with random entropy, `prepare phase2` (seconds at 2^14).
 3. `snarkjs groth16 setup`, one `zkey contribute`, `zkey beacon` with a fixed hash.
 4. Export `vkey.json` and the Solidity verifier. Append `VKEY_HASH = keccak256(vkey.json)` and `IS_DEV = true`. Artifacts are named `kanon_nonrev_v2_DEV.zkey` and so on, with `manifest.json {vkeyHash, zkeySha256, wasmSha256, dev: true}`.
-5. `scripts/v2/deploy.ts` refuses a verifier with `IS_DEV() == true` unless the chain id is 31337 or listed in a `DEV_CHAIN_IDS` constant, and `deploy-local.ts` refuses a non dev chain before it deploys anything. The live chain 55055 and the new production chain are never in it. The registry itself refuses a dev verifier off those chains (section 2.3).
+5. `scripts/v2/deploy.ts` refuses a verifier with `IS_DEV() == true` unless the chain id is 31337 or listed in a `DEV_CHAIN_IDS` constant, and `deploy-local.ts` refuses a non dev chain before it deploys anything. The production chain 55055 is never in it. The registry itself refuses a dev verifier off those chains (section 2.3).
 
 Production (not in the one-day build):
 

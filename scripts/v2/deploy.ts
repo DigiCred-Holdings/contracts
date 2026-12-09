@@ -2,6 +2,7 @@ import { ethers, upgrades } from "hardhat";
 import { BaseContract, Signer } from "ethers";
 import { IKanonDidRegistry, IPoseidonT4, KanonDidRegistry, KanonOrgRegistry, KanonResolverRegistry, KanonVdrInfo } from "../../typechain-types";
 import {
+  DeployAllowlistHandover,
   GovernanceDeployment,
   VotingParams,
   deployGovernance,
@@ -9,6 +10,7 @@ import {
   proposeAndExecute,
   requireDeployAllowlistOwner,
   requireDeployableChain,
+  requireDeploySigner,
   requireMinMembers,
   requireVerifierAllowed,
 } from "./lib";
@@ -26,7 +28,7 @@ export interface DeployKanonParams extends Omit<VotingParams, "quorumPercent"> {
 export interface KanonDeployment extends GovernanceDeployment {
   resolver: KanonResolverRegistry;
   hasher: IPoseidonT4;
-  deployAllowlistHandedOver: boolean;
+  deployAllowlistHandover: DeployAllowlistHandover;
 }
 
 export interface DeployVdrParams extends VotingParams {
@@ -72,7 +74,8 @@ async function deployUups(name: string, args: unknown[]): Promise<BaseContract> 
 
 export async function deployKanon(p: DeployKanonParams): Promise<KanonDeployment> {
   requireMinMembers(p.members);
-  await requireDeployableChain(ethers.provider);
+  const deployer = await requireDeploySigner();
+  await requireDeployableChain(ethers.provider, deployer.address);
   await requireDeployAllowlistOwner();
   const hasher = await ethers.deployContract("PoseidonT4");
   await hasher.waitForDeployment();
@@ -90,14 +93,15 @@ export async function deployKanon(p: DeployKanonParams): Promise<KanonDeployment
     p.pauser,
   ])) as unknown as KanonResolverRegistry;
   // the bootstrap signer stays a deployer, so deployVdr and later creates still work after this
-  const deployAllowlistHandedOver = await handOverDeployAllowlist(timelock);
+  const deployAllowlistHandover = await handOverDeployAllowlist(timelock);
   const hasherAt = (await ethers.getContractAt("IPoseidonT4", await hasher.getAddress())) as unknown as IPoseidonT4;
-  return { ...gov, resolver, hasher: hasherAt, deployAllowlistHandedOver };
+  return { ...gov, resolver, hasher: hasherAt, deployAllowlistHandover };
 }
 
 export async function deployVdr(p: DeployVdrParams): Promise<VdrDeployment> {
   requireMinMembers(p.members);
-  const chainId = await requireDeployableChain(ethers.provider);
+  const deployer = await requireDeploySigner();
+  const chainId = await requireDeployableChain(ethers.provider, deployer.address);
   const verifier = await ethers.getContractAt("IKanonNrVerifier", p.verifier);
   requireVerifierAllowed(await verifier.IS_DEV(), chainId);
   const gov = await deployGovernance({ ...p, name: `Kanon ${p.name}`, symbol: `KANON-${p.name.toUpperCase()}` });

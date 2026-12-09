@@ -1,6 +1,6 @@
 import { ethers } from "hardhat";
 import { getAddress, id, ZeroAddress, ZeroHash } from "ethers";
-import { DEPLOY_ALLOWLIST_ADDRESS, chainKind, hasDeployAllowlist } from "./lib";
+import { DEPLOY_ALLOWLIST_ADDRESS, V1_ALLOWLIST_CODE_HASH, chainKind, hasDeployAllowlist, runsV1Allowlist } from "./lib";
 import { vetAllowlist } from "./verify-allowlist";
 import {
   GOVERNANCE_POLICY,
@@ -107,7 +107,9 @@ export async function vetKanon(p: KanonVetParams): Promise<KanonReport> {
   const allowlistImplementations: string[] = [];
   if (await hasDeployAllowlist()) {
     problems.push(...(await vetAllowlist(timelock)).problems);
-    for (const log of await pagedLogs(DEPLOY_ALLOWLIST_ADDRESS, [UPGRADED])) {
+    // the v1 AccountPermissions has no upgrade, so skip paging through every block of 55055 for Upgraded logs
+    const logs = (await runsV1Allowlist()) ? [] : await pagedLogs(DEPLOY_ALLOWLIST_ADDRESS, [UPGRADED]);
+    for (const log of logs) {
       const impl = getAddress(ethers.dataSlice(log.topics[1], 12));
       allowlistImplementations.push(impl);
       const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
@@ -138,6 +140,7 @@ async function main(): Promise<void> {
     const g = { governor: report.governor, timelock: params.kanonTimelock, membership: report.membership };
     for (const line of await describeGovernance(g, "kanon")) console.log(line);
   }
+  if (await runsV1Allowlist()) console.log(`allowlist ${DEPLOY_ALLOWLIST_ADDRESS} runs the v1 AccountPermissions (code hash ${V1_ALLOWLIST_CODE_HASH})`);
   for (const impl of report.allowlistImplementations) console.log(`allowlist upgraded to ${impl}`);
   for (const line of [...report.upgrades, ...report.vdrs]) console.log(line);
   for (const problem of report.problems) console.log(`FAIL ${problem}`);

@@ -12,6 +12,7 @@ Every change below is a governance proposal. Kanon proposals go through the Kano
 | Before voting on `registerVdr`, `setRegistries` or `setGovernance` | `scripts/v2/verify-vdr.ts` (adds `KANON_VET_INFO` and the VDR pauser, and runs the Kanon check first). Before `registerVdr` it also requires a fresh stack, so register the governance org DID and do every other VDR action after `registerVdr` |
 | Before voting on an allowlist upgrade | `scripts/v2/verify-allowlist.ts` against a build of the new implementation |
 | Before proposing a registry, resolver or info upgrade | `scripts/v2/propose-upgrade.ts` (`KANON_UPGRADE_RESOLVER` is the Kanon resolver, and the proxy must be it or the info or a registry of a VDR registered in it) |
+| Before deploying any contract, and before voting to add a deployer | The deploy review in section 8 (`cast disassemble` and the source) |
 
 `verify-kanon.ts` and `verify-vdr.ts` print every past upgrade of the resolver, info and registry proxies that a Kanon proposal executed (`upgraded to <implementation> by a Kanon proposal in tx <hash>`), and `verify-kanon.ts` prints every VDR the resolver registered (`registered VDR <name> at <info> by a Kanon proposal in tx <hash>`). Match each line with its proposal. Any other implementation change, registration or role change after a proxy constructor fails the check.
 
@@ -77,3 +78,35 @@ The ACA-Py batcher and its recovery after a crash or a lost receipt are in `REVO
 ## 7. Governance org DID
 
 Right after Kanon registers a VDR (requirements section 16.1 step 7), one VDR proposal with two calls on its DID registry registers the governance org DID: `registerDid(governanceOrgId, doc)` then `setDidStatus(governanceOrgId, APPROVED)` (drop the second call when `didApprovalRequired` is false). `registerGovernanceDid` in `scripts/v2/deploy.ts` builds it, and `deploy-local.ts` runs it. Governed schemas name this DID as `issuerId`, so until then it resolves `notFound`. `verify-vdr.ts` prints its status.
+
+## 8. Deploy review
+
+Only allowlisted accounts can send a deploy transaction. The deploy-permissioning plugin (`kanon-vdr-besu-genesis/plugins/deploy-permissioning`) rejects a transaction with no `to` unless its sender is on the allowlist at `0x...8888`. Every transaction with a `to` passes, so `CREATE` and `CREATE2` inside a call are never checked. A contract that an allowlisted account deploys, like a factory, can then create contracts for anyone who can call it. So we only deploy a contract once we have inspected what it creates (Dave, 7 Dec 2026).
+
+Before deploying any contract, and before voting to add a deployer (for each contract that account will deploy):
+
+1. Look for `CREATE` (`0xf0`) and `CREATE2` (`0xf5`) in the init code and the runtime code. `cast disassemble` skips PUSH data, so a `0xf0` byte inside a PUSH is not a hit. From the build you deploy (`npx hardhat compile`):
+
+   ```sh
+   A=artifacts/contracts/v2/registries/KanonOrgRegistry.sol/KanonOrgRegistry.json
+   jq -r .bytecode "$A" | cast disassemble | grep -E ': CREATE2?$'
+   jq -r .deployedBytecode "$A" | cast disassemble | grep -E ': CREATE2?$'
+   ```
+
+   For a contract already on chain, pipe `cast code <address>` (runtime) and `cast tx <creation tx> input` (init code) the same way. For a proxy, check the implementation too (`cast implementation <proxy>`). No hit means the contract creates nothing itself. A hit is not proof: the disassembler also decodes the data after the last instruction, like the metadata hash, and some v2 contracts hit there although v2 creates nothing. So a hit means read the source.
+2. Read the source, imports included. Solidity creates contracts only with `new SomeContract(...)` or with `create` or `create2` in assembly, which is what OZ `Clones` and `Create2` use.
+3. If it can create contracts, write down what it creates, who can trigger that (anyone, a role, or only the constructor) and whether the created code is fixed or caller-supplied. A clone or proxy whose implementation the caller picks counts as caller-supplied. Check fixed created code the same way. Caller-supplied code is a way around the allowlist, so it needs a Kanon governance decision before the deploy.
+
+55055 also already has a public `SafeProxyFactory` from the v1 Safe setup (`0x36E78F76BE5DcEB848B054fa654B1A0c5CD89f9A`), so any account can create Safe proxies there that run any contract it names.
+
+### Allowlist ownership on 55055
+
+On 55055, `0x...8888` is the v1 `AccountPermissions` from the genesis. It is not a proxy, has no upgrade, and is owned by an EOA (`0x7be8C5F39992F0070Ac5712e650F6DF3F639376D` in the genesis). On 7 Dec 2026 its only deployer was `0xFEB5f8f56f2BfA7299B309446BE7CE07C5F11849`. It takes the same `addDeployer`, `removeDeployer` and `transferOwnership` calls as `KanonDeployAllowlist`. The v2 deploy hands it to Kanon governance in this order, rehearsed on a forked copy of 55055 on 7 Dec 2026. Two parts ran only on hardhat and anvil, not on that copy: removing `0xFEB5...1849` in step 6 and the `verify-kanon.ts` v1 mode in steps 3 and 7. The runbook below is `kanon-vdr-besu-genesis/docs/besu-26-upgrade-and-cancun-fork.md`.
+
+1. The v1 owner calls `addDeployer(<v2 deploy key>)`.
+2. Deploy v2 through a node's RPC, since the write endpoint is off: `--network kanon-55055`, `KANON_55055_RPC_URL` on a tunnel to a node (runbook step 4 has one, on local port 18545, the default), and the deploy key alone in `KANON_55055_KEYS`. No script runs this step yet, so write and review one first. `deploy-local.ts` refuses 55055 because it always deploys the dev verifier (the rehearsal used a patched copy). The new script runs `deployKanon` and then `deployVdr` from `scripts/v2/deploy.ts`, with the production ceremony verifier (`REVOCATION.md` section 4). It writes the deployment file with `deployAllowlistHandover`. `registerVdr` and the governance org DID (section 7) are member proposals after that. `deployKanon` checks that the deploy key can deploy and leaves the allowlist alone (`deployAllowlistHandover` is `pending`).
+3. Run `npx hardhat run scripts/v2/verify-kanon.ts --network kanon-55055` with `KANON_VET_KANON_TIMELOCK` set to the address step 4 will send (`kanon.timelock` in the deployment file, not a VDR timelock), `KANON_VET_RESOLVER` to `resolverRegistry` and `KANON_VET_PAUSER` to the Kanon pauser the deploy used. It must print exactly one `FAIL` line: `FAIL 0x0000000000000000000000000000000000008888: owner is <v1 owner>, expected the Kanon timelock <that address>`. Any other `FAIL` line means a wrong address or a wrong deploy, so stop.
+4. The v1 owner calls `transferOwnership(<the address step 3 checked>)`. It is one step with no accept, so a typo loses the allowlist for good. Until this step `verify-kanon.ts` fails on the owner.
+5. From then on deployers change only through Kanon proposals: `propose-deployers.ts` with a member key first in `KANON_55055_KEYS` (it proposes from signer 0), 2 FOR votes, queue, execute. It refuses `KANON_ALLOWLIST_ACTION=upgrade` here, because the v1 contract has no `upgradeToAndCall`.
+6. A Kanon proposal removes the v2 deploy key and `0xFEB5...1849` (`KANON_ALLOWLIST_ACTION=remove` with both addresses), after the last create that needs the deploy key. Leave `0xFEB5...1849` out if it is still in use. Before that proposal the archive must run the plugin jar that runbook step 1 rolls out (`fb3595cf` in the rehearsal, or the same source rebuilt, with the same sha256 on all six hosts). An older jar fails to replay creates by a removed deployer, so Blockscout traces of every v2 deploy are wrong from then on.
+7. Check `getAllDeployers()` and `canDeploy` on every node, then run `verify-kanon.ts`. It accepts the v1 code by its hash instead of the proxy checks, and still checks the owner and `canDeploy`.

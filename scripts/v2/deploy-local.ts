@@ -27,13 +27,13 @@ async function localGovernanceDidDoc(member: Signer): Promise<IKanonDidRegistry.
 }
 
 async function main(): Promise<void> {
-  const [, memberA, memberB, memberC, pauser] = await ethers.getSigners();
+  const [deployer, memberA, memberB, memberC, pauser] = await ethers.getSigners();
   const voters = [memberA, memberB, memberC];
   const members = await Promise.all(voters.map((s) => s.getAddress()));
   const pauserAddress = await pauser.getAddress();
 
   // this script always deploys the dev verifier, so refuse a non dev chain before anything is deployed
-  requireVerifierAllowed(true, await requireDeployableChain(ethers.provider));
+  requireVerifierAllowed(true, await requireDeployableChain(ethers.provider, deployer.address));
   const kanon = await deployKanon({ ...VOTING, pauser: pauserAddress, members });
   const verifier = await ethers.deployContract("KanonNrVerifierV2");
   await verifier.waitForDeployment();
@@ -59,7 +59,8 @@ async function main(): Promise<void> {
     resolverRegistry: await kanon.resolver.getAddress(),
     poseidonT4: await kanon.hasher.getAddress(),
     nrVerifier: await verifier.getAddress(),
-    deployAllowlist: kanon.deployAllowlistHandedOver ? DEPLOY_ALLOWLIST_ADDRESS : null,
+    deployAllowlist: kanon.deployAllowlistHandover === "none" ? null : DEPLOY_ALLOWLIST_ADDRESS,
+    deployAllowlistHandover: kanon.deployAllowlistHandover,
     kanon: {
       membership: await kanon.membership.getAddress(),
       timelock: await kanon.timelock.getAddress(),

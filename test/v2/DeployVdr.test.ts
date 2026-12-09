@@ -4,7 +4,6 @@ import { DEFAULT_GRACE_SECONDS, deployKanon, deployVdr, registerVdrViaKanon } fr
 import {
   CANCUN_PROBE,
   DEV_CHAIN_IDS,
-  RETIRED_CHAIN_IDS,
   proposeAndExecute,
   requireDeployableChain,
   requireVerifierAllowed,
@@ -138,10 +137,10 @@ describe("v2 deployVdr", function () {
     expect(() => requireVerifierAllowed(false, 55055n)).to.not.throw();
   });
 
-  it("refuses the retired chain id and a chain without Cancun before deploying anything", async () => {
-    expect([...RETIRED_CHAIN_IDS]).to.include(55055n);
+  it("takes chain 55055 and refuses a chain without Cancun before deploying anything", async () => {
+    const [deployer] = await ethers.getSigners();
     expect(await ethers.provider.call({ data: CANCUN_PROBE })).to.equal(ethers.toBeHex(1n, 32));
-    expect(await requireDeployableChain(ethers.provider)).to.equal(31337n);
+    expect(await requireDeployableChain(ethers.provider, deployer.address)).to.equal(31337n);
     const chainWith = (chainId: bigint, call: () => Promise<string>) => ({
       getNetwork: async () => ({ chainId }) as Awaited<ReturnType<typeof ethers.provider.getNetwork>>,
       call,
@@ -149,13 +148,23 @@ describe("v2 deployVdr", function () {
     const london = async (): Promise<string> => {
       throw new Error("Invalid opcode: 0x5f");
     };
-    await expect(requireDeployableChain(chainWith(55055n, () => ethers.provider.call({ data: CANCUN_PROBE })))).to.be.rejectedWith(
-      /retired v1 chain id/,
-    );
-    await expect(requireDeployableChain(chainWith(55099n, london))).to.be.rejectedWith(/lacks Cancun/);
-    await expect(requireDeployableChain(chainWith(55099n, async () => "0x"))).to.be.rejectedWith(/Cancun probe/);
-    await expect(requireDeployableChain(chainWith(55099n, () => ethers.provider.call({ data: CANCUN_PROBE })))).to.eventually.equal(
-      55099n,
-    );
+    const probe = (): Promise<string> => ethers.provider.call({ data: CANCUN_PROBE });
+    await expect(requireDeployableChain(chainWith(55055n, probe), deployer.address)).to.eventually.equal(55055n);
+    await expect(requireDeployableChain(chainWith(55099n, london), deployer.address)).to.be.rejectedWith(/lacks Cancun/);
+    await expect(requireDeployableChain(chainWith(55099n, async () => "0x"), deployer.address)).to.be.rejectedWith(/Cancun probe/);
+    await expect(requireDeployableChain(chainWith(55099n, probe), deployer.address)).to.eventually.equal(55099n);
+  });
+
+  it("names the missing deploy key when the network has no signer", async () => {
+    const [, m1, m2, m3, pauser] = await ethers.getSigners();
+    const getSigners = ethers.getSigners;
+    ethers.getSigners = async () => [];
+    try {
+      await expect(deployKanon({ ...KANON_TIMING, pauser: pauser.address, members: [m1.address, m2.address, m3.address] })).to.be.rejectedWith(
+        "network hardhat has no signer, set its keys with the deploy key first (KANON_55055_KEYS on kanon-55055)",
+      );
+    } finally {
+      ethers.getSigners = getSigners;
+    }
   });
 });

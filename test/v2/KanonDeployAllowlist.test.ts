@@ -128,7 +128,7 @@ describe("v2 KanonDeployAllowlist", function () {
     const [deployer, m1, m2, m3, pauser, , newDeployer, newOwner] = signers;
     const kanon = await deployKanon({ ...VOTING, pauser: pauser.address, members: [m1.address, m2.address, m3.address] });
     const timelock = await kanon.timelock.getAddress();
-    expect(kanon.deployAllowlistHandedOver).to.equal(true);
+    expect(kanon.deployAllowlistHandover).to.equal("done");
     expect(await allowlist.owner()).to.equal(timelock);
     expect(await allowlist.canDeploy(deployer.address)).to.equal(true);
     await expect(allowlist.connect(deployer).addDeployer(newDeployer.address))

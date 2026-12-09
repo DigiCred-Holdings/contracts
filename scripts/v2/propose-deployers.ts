@@ -1,6 +1,6 @@
 import { ethers } from "hardhat";
 import { ZeroAddress, getAddress, isAddress } from "ethers";
-import { DEPLOY_ALLOWLIST_ADDRESS, withProposer } from "./lib";
+import { DEPLOY_ALLOWLIST_ADDRESS, runsV1Allowlist, withProposer } from "./lib";
 
 export type AllowlistAction = "add" | "remove" | "upgrade" | "transfer-owner";
 
@@ -39,6 +39,7 @@ export async function buildAllowlistProposal(
   let description: string;
   if (action === "upgrade") {
     if (addresses.length !== 1) throw new Error("upgrade takes exactly one implementation address");
+    if (await runsV1Allowlist(allowlist)) throw new Error(`${allowlist} runs the v1 AccountPermissions, which has no upgradeToAndCall`);
     const code = await ethers.provider.getCode(addresses[0]);
     if (code === "0x") throw new Error(`no code at implementation ${addresses[0]}`);
     calldatas = [iface.encodeFunctionData("upgradeToAndCall", [addresses[0], "0x"])];

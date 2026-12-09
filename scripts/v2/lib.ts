@@ -1,14 +1,12 @@
 import { ethers, network } from "hardhat";
 import { mine, time } from "@nomicfoundation/hardhat-network-helpers";
-import { BytesLike, Provider, Signer, ZeroAddress, getAddress, getCreateAddress } from "ethers";
+import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
+import { BytesLike, Provider, Signer, ZeroAddress, getAddress, getCreateAddress, keccak256 } from "ethers";
 import { KanonGovernor, KanonMembership, KanonTimelockV2 } from "../../typechain-types";
 
-// Chains where a verifier with IS_DEV() == true may be deployed. Never add 55055 or the production chain.
+// Chains where a verifier with IS_DEV() == true may be deployed. Never add 55055, the production chain.
 // KanonRevocationRegistry._devChain holds the same list on chain.
 export const DEV_CHAIN_IDS: readonly bigint[] = [31337n, 55056n];
-
-// The retired v1 chain. A v2 chain on the same id gives no EIP-155 replay protection against its old transactions.
-export const RETIRED_CHAIN_IDS: readonly bigint[] = [55055n];
 
 export function requireVerifierAllowed(isDev: boolean, chainId: bigint): void {
   if (isDev && !DEV_CHAIN_IDS.includes(chainId)) {
@@ -20,19 +18,28 @@ export function requireVerifierAllowed(isDev: boolean, chainId: bigint): void {
 // TSTORE, TLOAD and MCOPY (Cancun), which the v2 contracts are compiled for.
 export const CANCUN_PROBE = "0x60015f5d5f5c5f5260205f60205e60206020f3";
 
-export async function requireDeployableChain(provider: Pick<Provider, "getNetwork" | "call">): Promise<bigint> {
+/** `from` must be the deploy key: the deploy-permissioning plugin refuses a create-shaped call from a sender that is not on the allowlist, even with no `from`. */
+export async function requireDeployableChain(provider: Pick<Provider, "getNetwork" | "call">, from: string): Promise<bigint> {
   const { chainId } = await provider.getNetwork();
-  if (RETIRED_CHAIN_IDS.includes(chainId)) {
-    throw new Error(`refusing to deploy Kanon v2 on chain ${chainId}, it is the retired v1 chain id`);
-  }
   let out: string;
   try {
-    out = await provider.call({ data: CANCUN_PROBE });
+    out = await provider.call({ from, data: CANCUN_PROBE });
   } catch (err) {
+    if (String(err).includes("is not an allowed deployer")) {
+      throw new Error(`${from} is not an allowed deployer on chain ${chainId}, refusing to deploy Kanon v2: ${String(err)}`);
+    }
     throw new Error(`chain ${chainId} lacks Cancun (PUSH0, TSTORE, MCOPY), refusing to deploy Kanon v2: ${String(err)}`);
   }
   if (out.toLowerCase() !== "0x" + "00".repeat(31) + "01") throw new Error(`chain ${chainId} gave ${out} for the Cancun probe, refusing to deploy Kanon v2`);
   return chainId;
+}
+
+export async function requireDeploySigner(): Promise<HardhatEthersSigner> {
+  const [deployer] = await ethers.getSigners();
+  if (deployer === undefined) {
+    throw new Error(`network ${network.name} has no signer, set its keys with the deploy key first (KANON_55055_KEYS on kanon-55055)`);
+  }
+  return deployer;
 }
 
 // mirrors KanonGovernor.MIN_MEMBERS, KanonGovernor.MIN_FOR_VOTES and KanonMembership.MIN_MEMBERS
@@ -125,29 +132,48 @@ export async function deployGovernance(p: GovernanceParams): Promise<GovernanceD
 
 export const DEPLOY_ALLOWLIST_ADDRESS = "0x0000000000000000000000000000000000008888";
 
+// keccak256 of the v1 AccountPermissions runtime in the 55055 genesis. KanonDeployAllowlist's ABI fits it, minus upgrades.
+export const V1_ALLOWLIST_CODE_HASH = "0x8b4221490185587f0190f688955b53035c62a25aa1b29cc93efa20b1f6cf754c";
+
 export async function hasDeployAllowlist(): Promise<boolean> {
   return (await ethers.provider.getCode(DEPLOY_ALLOWLIST_ADDRESS)) !== "0x";
 }
 
-/** Fails before anything is deployed when the bootstrap signer can't hand the allowlist over afterwards. */
+export async function runsV1Allowlist(allowlist: string = DEPLOY_ALLOWLIST_ADDRESS): Promise<boolean> {
+  return keccak256(await ethers.provider.getCode(allowlist)) === V1_ALLOWLIST_CODE_HASH;
+}
+
+/**
+ * Fails before anything is deployed when the bootstrap signer can't hand the allowlist over afterwards. The v1
+ * allowlist is handed over by its own owner after the deploy, so there the signer only has to be an allowed deployer.
+ */
 export async function requireDeployAllowlistOwner(): Promise<void> {
   if (!(await hasDeployAllowlist())) return;
   const [deployer] = await ethers.getSigners();
   const allowlist = await ethers.getContractAt("KanonDeployAllowlist", DEPLOY_ALLOWLIST_ADDRESS);
+  if (await runsV1Allowlist()) {
+    if (!(await allowlist.canDeploy(deployer.address))) {
+      throw new Error(`${deployer.address} is not an allowed deployer on the v1 allowlist ${DEPLOY_ALLOWLIST_ADDRESS}, its owner has to add it first`);
+    }
+    return;
+  }
   const owner = getAddress(await allowlist.owner());
   if (owner !== getAddress(await deployer.getAddress())) {
     throw new Error(`deploy allowlist ${DEPLOY_ALLOWLIST_ADDRESS} is owned by ${owner}, not the deploying signer`);
   }
 }
 
-/** Returns false when the chain has no allowlist at 0x...8888 (hardhat). */
-export async function handOverDeployAllowlist(timelock: string): Promise<boolean> {
-  if (!(await hasDeployAllowlist())) return false;
+export type DeployAllowlistHandover = "none" | "done" | "pending";
+
+/** "none" when the chain has no allowlist at 0x...8888 (hardhat), "pending" on the v1 allowlist, which its owner hands over. */
+export async function handOverDeployAllowlist(timelock: string): Promise<DeployAllowlistHandover> {
+  if (!(await hasDeployAllowlist())) return "none";
+  if (await runsV1Allowlist()) return "pending";
   const allowlist = await ethers.getContractAt("KanonDeployAllowlist", DEPLOY_ALLOWLIST_ADDRESS);
   await (await allowlist.transferOwnership(timelock)).wait();
   const owner = getAddress(await allowlist.owner());
   if (owner !== getAddress(timelock)) throw new Error(`deploy allowlist owner is ${owner} after handover, expected ${timelock}`);
-  return true;
+  return "done";
 }
 
 export type ChainKind = "dev" | "real";
