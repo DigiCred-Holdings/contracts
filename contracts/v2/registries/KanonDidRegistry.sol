@@ -12,6 +12,8 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
         IKanonOrgRegistry orgs;
         mapping(bytes16 => DidRecord) dids;
         bool didApprovalRequired;
+        mapping(bytes16 => uint64) version;
+        mapping(bytes16 => uint64) changed;
     }
 
     // keccak256(abi.encode(uint256(keccak256("kanon.v2.KanonDidRegistry")) - 1)) & ~bytes32(uint256(0xff))
@@ -51,6 +53,7 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
         rec.createdAt = uint64(block.timestamp);
         rec.updatedAt = uint64(block.timestamp);
         emit DidRegistered(orgId, rec.status);
+        _recordVersion(s, orgId, doc);
     }
 
     function updateDid(bytes16 orgId, DidDocument calldata doc) external whenNotPaused {
@@ -64,6 +67,7 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
         _store(rec.doc, doc);
         rec.updatedAt = uint64(block.timestamp);
         emit DidUpdated(orgId);
+        _recordVersion(s, orgId, doc);
     }
 
     function setDidStatus(bytes16 orgId, KanonTypes.Status to) external whenNotPaused onlyRole(GOVERNANCE_ROLE) {
@@ -95,6 +99,11 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
 
     function exists(bytes16 orgId) external view returns (bool) {
         return _s().dids[orgId].status != KanonTypes.Status.NONE;
+    }
+
+    function versionOf(bytes16 orgId) external view returns (uint64 latestVersion, uint64 changed) {
+        DidStorage storage s = _s();
+        return (s.version[orgId], s.changed[orgId]);
     }
 
     function dependencies() external view returns (address orgs) {
@@ -213,6 +222,14 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
         for (uint256 i = 0; i < doc.services.length; ++i) {
             dst.services.push(doc.services[i]);
         }
+    }
+
+    /// ERC-1056 style history in logs, walked back from changed through each event's previousChange.
+    function _recordVersion(DidStorage storage s, bytes16 orgId, DidDocument calldata doc) private {
+        uint64 next = s.version[orgId] + 1;
+        emit DidDocumentSet(orgId, next, s.changed[orgId], doc);
+        s.version[orgId] = next;
+        s.changed[orgId] = uint64(block.number);
     }
 
     function _onlyAdmin(DidStorage storage s, bytes16 orgId) private view {

@@ -68,6 +68,8 @@ interface IKanonDidRegistry {
 
     event DidRegistered(bytes16 indexed orgId, KanonTypes.Status status);
     event DidUpdated(bytes16 indexed orgId);
+    /// Emitted by registerDid and updateDid. previousChange is the block of the DidDocumentSet before it, zero for the first.
+    event DidDocumentSet(bytes16 indexed orgId, uint64 version, uint64 previousChange, DidDocument doc);
     event DidStatusChanged(bytes16 indexed orgId, KanonTypes.Status from, KanonTypes.Status to, bool byGovernance);
     event DidApprovalRequiredSet(bool required);
 
@@ -88,6 +90,9 @@ interface IKanonDidRegistry {
 
     function getDid(bytes16 orgId) external view returns (DidRecord memory);
     function exists(bytes16 orgId) external view returns (bool);
+
+    /// Version and block (ERC-1056 changed) of the latest DidDocumentSet, where the walk back through previousChange starts.
+    function versionOf(bytes16 orgId) external view returns (uint64 latestVersion, uint64 changed);
 
     /// DID status and the owner org status, so resolvers can report both.
     function stateOf(bytes16 orgId) external view returns (KanonTypes.Status didStatus, KanonTypes.Status orgStatus);

@@ -16,6 +16,7 @@ contract KanonOrgRegistry is KanonRegistryBase, IKanonOrgRegistry {
         mapping(bytes16 => mapping(address => uint64)) invites;
         mapping(bytes16 => uint64) inviteEpoch;
         mapping(bytes16 => address) pendingAdmin;
+        mapping(bytes16 => bytes32) nextAdminDigest;
     }
 
     // keccak256(abi.encode(uint256(keccak256("kanon.v2.KanonOrgRegistry")) - 1)) & ~bytes32(uint256(0xff))
@@ -70,12 +71,18 @@ contract KanonOrgRegistry is KanonRegistryBase, IKanonOrgRegistry {
     function replaceAdmin(bytes16 orgId, address newAdmin) external whenNotPaused onlyRole(GOVERNANCE_ROLE) {
         _existing(orgId);
         _changeAdmin(orgId, newAdmin, true);
+        OrgStorage storage s = _s();
+        if (s.nextAdminDigest[orgId] != bytes32(0)) {
+            delete s.nextAdminDigest[orgId];
+            emit NextAdminCleared(orgId);
+        }
     }
 
     function transferAdmin(bytes16 orgId, address newAdmin) external whenNotPaused {
         _onlyAdmin(orgId);
         _requireActive(orgId);
         OrgStorage storage s = _s();
+        if (s.nextAdminDigest[orgId] != bytes32(0)) revert PreRotationActive(orgId);
         address admin = s.orgs[orgId].admin;
         if (newAdmin == address(0)) revert ZeroAdmin();
         if (newAdmin == admin) revert SameAdmin();
@@ -89,7 +96,33 @@ contract KanonOrgRegistry is KanonRegistryBase, IKanonOrgRegistry {
         OrgStorage storage s = _s();
         if (msg.sender == address(0) || s.pendingAdmin[orgId] != msg.sender) revert NotPendingAdmin(orgId, msg.sender);
         _requireActive(orgId);
+        if (s.nextAdminDigest[orgId] != bytes32(0)) revert PreRotationActive(orgId);
         _changeAdmin(orgId, msg.sender, false);
+    }
+
+    function commitNextAdmin(bytes16 orgId, bytes32 digest) external whenNotPaused {
+        _onlyAdmin(orgId);
+        _requireActive(orgId);
+        if (digest == bytes32(0)) revert ZeroDigest();
+        OrgStorage storage s = _s();
+        // a digest would let a proposal hand the governance org to an address no voter saw
+        if (orgId == s.governanceOrgId) revert GovernanceOrgNoPreRotation(orgId);
+        if (s.nextAdminDigest[orgId] != bytes32(0)) revert NextAdminAlreadyCommitted(orgId);
+        s.nextAdminDigest[orgId] = digest;
+        emit NextAdminCommitted(orgId, digest);
+    }
+
+    /// KERI pre-rotation: only the committed key itself can reveal it, so a stolen current key can't front-run this.
+    function rotateAdmin(bytes16 orgId, bytes32 salt, bytes32 newNextDigest) external whenNotPaused {
+        OrgStorage storage s = _s();
+        if (s.nextAdminDigest[orgId] != keccak256(abi.encode(block.chainid, address(this), orgId, msg.sender, salt))) {
+            revert NextAdminMismatch(orgId, msg.sender);
+        }
+        if (newNextDigest == bytes32(0)) revert ZeroDigest();
+        address oldAdmin = s.orgs[orgId].admin;
+        _changeAdmin(orgId, msg.sender, false);
+        s.nextAdminDigest[orgId] = newNextDigest;
+        emit AdminRotated(orgId, oldAdmin, msg.sender, newNextDigest);
     }
 
     function cancelAdminTransfer(bytes16 orgId) external whenNotPaused {
@@ -177,6 +210,10 @@ contract KanonOrgRegistry is KanonRegistryBase, IKanonOrgRegistry {
 
     function pendingAdminOf(bytes16 orgId) external view returns (address) {
         return _s().pendingAdmin[orgId];
+    }
+
+    function nextAdminDigestOf(bytes16 orgId) external view returns (bytes32) {
+        return _s().nextAdminDigest[orgId];
     }
 
     function orgOf(address account) external view returns (bytes16) {

@@ -31,13 +31,20 @@ Binding behaviour for every v2 client: the sdk (`@ajna-inc/kanon-sdk/v2`), credo
     - `Bls12381G2Key2020`: `publicKeyMultibase` = `z` + base58btc(0xeb 0x01 + 96 byte key).
     - `JsonWebKey2020`: `publicKeyJwk` = JSON.parse(utf8(publicKey)). Writers store only the public members (`kty`, `crv`, `x`, `y`, `n`, `e`, plus `kid`, `alg`, `use`, `key_ops`) and refuse a JWK that has `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth` or `k`, because the document is public forever.
     - `Multikey`: `publicKeyMultibase` = utf8(publicKey) as stored.
-    - The contract caps a `JsonWebKey2020` or `Multikey` `publicKey` at 4096 bytes, enough for an ML-DSA-87 key in either encoding. A document holds at most 16 verification methods and 16 services, and the largest one fits one transaction (about 58M gas).
+    - The contract caps a `JsonWebKey2020` or `Multikey` `publicKey` at 4096 bytes, enough for an ML-DSA-87 key in either encoding. A document holds at most 16 verification methods and 16 services, and the largest one fits one transaction (about 59M gas with its `DidDocumentSet` event).
   - Relationship arrays reference `<did>#<fragment>`.
   - `service[i]`: `id` `<did>#<fragment>`, `type` serviceType, `serviceEndpoint` endpoint.
 - `didDocumentMetadata`:
   - `deactivated`: true when the DID status is ARCHIVED or REVOKED.
   - `created`, `updated`: ISO 8601 from the record.
+  - `versionId`: `latestVersion` from `versionOf(orgId)` as a decimal string, left out when it is 0.
   - `kanon`: `{ vdr, vdrActive, didStatus, orgStatus }`, with statuses as the enum names (`APPROVED`, ...).
+
+### DID document history
+
+- `registerDid` and `updateDid` emit `DidDocumentSet(bytes16 indexed orgId, uint64 version, uint64 previousChange, DidDocument doc)` with the full document as stored. `version` is 1 for `registerDid` and goes up by one on every `updateDid`. `previousChange` is the block number of the `DidDocumentSet` before it, 0 for the first. `setDidStatus` never emits it. `DidRegistered` and `DidUpdated` are still emitted, and `getDid` and `DidRecord` are unchanged.
+- `versionOf(orgId)` returns `(latestVersion, changed)`: the latest version and the block number of its `DidDocumentSet` (`changed`, as in ERC-1056), `(0, 0)` before `registerDid`.
+- To rebuild older documents from logs (ERC-1056 style, works on pruned nodes that keep logs): read `versionOf`, then start at block `changed` and look for version `latestVersion`: fetch the `DidDocumentSet` logs for `orgId` in that block and take the one with that `version` (one block can hold several). Then follow its `previousChange` and look for `version - 1` there, until `previousChange` is 0.
 
 ### DID status and registrar (pending Dave)
 
@@ -119,9 +126,22 @@ Failures use the VER-001 mode (reject by default, warn for tests only). There is
 ## Org admin and members
 
 - `transferAdmin(org, newAdmin)` only offers the admin role. The new account takes it with `acceptAdmin(org)`, and the admin can withdraw the offer with `cancelAdminTransfer(org)`. `pendingAdminOf(org)` reads the offer.
-- `addMember`, `acceptMembership`, `transferAdmin` and `acceptAdmin` need the org `PENDING` or `APPROVED`. `removeMember` and `leaveOrg` work in any status.
-- Every admin change (`acceptAdmin`, governance `replaceAdmin`) and every org status other than `APPROVED` drops all pending invites and the admin offer (`PendingCleared`). `isInvited` is true only for a live invite.
-- `removeMember` and `leaveOrg` also drop the admin offer when it names that account (`AdminTransferCancelled`), so a removed or departed member can't take the org with `acceptAdmin` (ORG-010).
+- `addMember`, `acceptMembership`, `transferAdmin` and `acceptAdmin` need the org `PENDING` or `APPROVED`. `rotateAdmin`, `removeMember` and `leaveOrg` work in any status.
+- Every admin change (`acceptAdmin`, `rotateAdmin`, governance `replaceAdmin`) and every org status other than `APPROVED` drops all pending invites and the admin offer (`PendingCleared`). `isInvited` is true only for a live invite.
+- `removeMember` and `leaveOrg` also drop the admin offer when it names that account (`AdminTransferCancelled`), so a removed or departed member can't take the org with `acceptAdmin` (ORG-010). They leave a committed next admin alone, because the contract holds only its digest: a removed or departed member whose address is committed can still take the org with `rotateAdmin` until governance `replaceAdmin`. Never commit an address that is or may become a member.
+
+### Admin pre-rotation
+
+KERI style: the admin commits a hash of the next admin, and only that next admin can later take the org, with no governance vote (`OPERATIONS.md` section 4).
+
+- Digest: `keccak256(abi.encode(uint256 chainId, address orgRegistry, bytes16 orgId, address nextAdmin, bytes32 salt))`, with the org registry proxy address from `KanonVdrInfo.registries()`. Check the encoding against `test/v2/vectors/pre-rotation-v2.json`. Compute it offline with a fresh random 32 byte salt and a fresh key that never sent a transaction. Never send the next admin address or the salt to an RPC before the rotation, because that reveals the commitment.
+- Use a different next admin key for every org. An address is in at most one org per VDR, so after a key committed for two orgs rotates the first, `rotateAdmin` on the second reverts `AdminIsMemberOfAnotherOrg` and only governance `replaceAdmin` recovers it.
+- `commitNextAdmin(orgId, digest)`: org admin only (`NotOrgAdmin`), org `PENDING` or `APPROVED` (`OrgClosed`), only while `nextAdminDigestOf(orgId)` is zero (`NextAdminAlreadyCommitted`). A zero digest reverts `ZeroDigest`. The governance org reverts `GovernanceOrgNoPreRotation(orgId)`, so every handover of it names the new admin in a proposal. Emits `NextAdminCommitted(orgId, digest)`. Commit soon after the org is registered: until then a thief with the admin key can commit its own next admin.
+- The contract can't check what a digest commits to, so a wrongly encoded one is accepted and only governance `replaceAdmin` gets rid of it. Right after `commitNextAdmin` or `rotateAdmin`, recompute the digest offline and compare it with `nextAdminDigestOf(orgId)`.
+- `rotateAdmin(orgId, salt, newNextDigest)`: sent by the committed next admin itself, since the contract rebuilds the digest from `msg.sender`. Any other sender, salt, org, chain or registry reverts `NextAdminMismatch(orgId, caller)`. It works in any org status. `newNextDigest` must be non-zero (`ZeroDigest`), and the next admin must not be the current admin (`SameAdmin`) and must be in no other org (`AdminIsMemberOfAnotherOrg`). It changes the admin like `acceptAdmin` (`OrgAdminChanged` with `byGovernance=false`, then `PendingCleared`, so the old admin loses its membership and every invite and admin offer drops), stores `newNextDigest` and emits `AdminRotated(orgId, oldAdmin, newAdmin, newNextDigest)`. `newNextDigest` must commit another fresh key, never the one being revealed.
+- While a digest is set, `transferAdmin` and `acceptAdmin` revert `PreRotationActive(orgId)`, including for an offer made before the commit (`cancelAdminTransfer` still works), so the admin changes only through `rotateAdmin` or governance `replaceAdmin`. `rotateAdmin` always stores a new digest, so only `replaceAdmin` brings `transferAdmin` back.
+- Only `rotateAdmin` (which stores `newNextDigest`) and governance `replaceAdmin` (which clears the digest and emits `NextAdminCleared(orgId)`) change a digest. The current admin can't change or clear it. After `replaceAdmin` the new admin can commit again. `setOrgStatus` leaves it alone.
+- The next admin key is a cold key kept outside the agent wallet. Agents (ACA-Py, Credo) may send `commitNextAdmin` with the admin key but never hold the next admin key or sign `rotateAdmin`. An operator signs `rotateAdmin` offline with the cold key. After a rotation the cold key is the admin. By default (pending Dave) it stays admin and offline, and adds a new agent key as a member that issues and revokes. Governance `replaceAdmin` is the way back to an agent admin (`OPERATIONS.md` section 4).
 
 ## What v2 removes
 

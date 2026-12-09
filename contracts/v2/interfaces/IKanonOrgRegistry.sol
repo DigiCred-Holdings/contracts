@@ -38,11 +38,19 @@ interface IKanonOrgRegistry {
     error GovernanceOrgNotClosable(bytes16 orgId);
     error NotPendingAdmin(bytes16 orgId, address caller);
     error NoPendingAdmin(bytes16 orgId);
+    error NextAdminAlreadyCommitted(bytes16 orgId);
+    error NextAdminMismatch(bytes16 orgId, address caller);
+    error ZeroDigest();
+    error PreRotationActive(bytes16 orgId);
+    error GovernanceOrgNoPreRotation(bytes16 orgId);
 
     event OrgRegistered(bytes16 indexed orgId, address indexed admin, string name, KanonTypes.Status status, Capabilities caps);
     event OrgStatusChanged(bytes16 indexed orgId, KanonTypes.Status from, KanonTypes.Status to);
     event OrgCapabilitiesChanged(bytes16 indexed orgId, Capabilities caps);
     event OrgAdminChanged(bytes16 indexed orgId, address indexed oldAdmin, address indexed newAdmin, bool byGovernance);
+    event NextAdminCommitted(bytes16 indexed orgId, bytes32 digest);
+    event AdminRotated(bytes16 indexed orgId, address indexed oldAdmin, address indexed newAdmin, bytes32 newNextDigest);
+    event NextAdminCleared(bytes16 indexed orgId);
     event MemberInvited(bytes16 indexed orgId, address indexed member);
     event InviteCancelled(bytes16 indexed orgId, address indexed member);
     event MemberAdded(bytes16 indexed orgId, address indexed member);
@@ -65,7 +73,7 @@ interface IKanonOrgRegistry {
     function setCapabilities(bytes16 orgId, Capabilities calldata caps) external;
 
     /// GOVERNANCE_ROLE. Recovery when the admin key is lost or compromised, in any org status. Like every admin
-    /// change it drops pending invites and admin offers.
+    /// change it drops pending invites and admin offers. It also clears a committed next admin.
     function replaceAdmin(bytes16 orgId, address newAdmin) external;
 
     /// Org admin only, while the org is PENDING or APPROVED (OrgClosed otherwise). Offers the admin role to
@@ -74,6 +82,13 @@ interface IKanonOrgRegistry {
 
     /// The pending admin, while the org is PENDING or APPROVED and the account is in no other org.
     function acceptAdmin(bytes16 orgId) external;
+
+    /// Org admin only, org PENDING or APPROVED, no digest set, never the governance org. Blocks transferAdmin and
+    /// acceptAdmin until replaceAdmin.
+    function commitNextAdmin(bytes16 orgId, bytes32 digest) external;
+
+    /// The committed next admin takes the org in any status, and commits the admin after it.
+    function rotateAdmin(bytes16 orgId, bytes32 salt, bytes32 newNextDigest) external;
 
     /// Org admin only. Withdraws the pending admin offer.
     function cancelAdminTransfer(bytes16 orgId) external;
@@ -95,6 +110,8 @@ interface IKanonOrgRegistry {
     function isInvited(bytes16 orgId, address account) external view returns (bool);
     /// Zero when no admin transfer is pending.
     function pendingAdminOf(bytes16 orgId) external view returns (address);
+    /// keccak256(abi.encode(block.chainid, address(this), orgId, nextAdmin, salt)), zero when none is committed.
+    function nextAdminDigestOf(bytes16 orgId) external view returns (bytes32);
 
     function getOrg(bytes16 orgId) external view returns (Org memory);
     function exists(bytes16 orgId) external view returns (bool);

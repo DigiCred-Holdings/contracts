@@ -1,6 +1,6 @@
 import { expect } from "chai";
 import { ethers } from "hardhat";
-import { Interface } from "ethers";
+import { ContractTransactionResponse, Interface } from "ethers";
 import { loadFixture } from "@nomicfoundation/hardhat-toolbox/network-helpers";
 import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
 
@@ -45,6 +45,20 @@ function validDoc(): Doc {
     capabilityInvocation: [],
     capabilityDelegation: [],
     services: [svc("didcomm")],
+  };
+}
+
+function largestDoc(seed: string): Doc {
+  const vms = Array.from({ length: 16 }, (_, i) => vm(`${seed}${i}`, 4096, VmType.Multikey));
+  const ids = vms.map((m) => m.id);
+  return {
+    verificationMethods: vms,
+    authentication: ids,
+    assertionMethod: ids,
+    keyAgreement: ids,
+    capabilityInvocation: ids,
+    capabilityDelegation: ids,
+    services: Array.from({ length: 16 }, (_, i) => svc(`${seed}s${i}`, "t".repeat(64), "e".repeat(512))),
   };
 }
 
@@ -141,6 +155,14 @@ describe("KanonDidRegistry", function () {
       await expect(dids.connect(admin).registerDid(orgId, validDoc()))
         .to.be.revertedWithCustomError(dids, "DidExists")
         .withArgs(orgId);
+    });
+
+    it("registering a largest document fits the 80M gas budget", async function () {
+      skipUnderCoverage(this);
+      const receipt = await (await reg.dids.connect(admin).registerDid(orgId, largestDoc("a"), { gasLimit: 100_000_000n })).wait();
+      expect(receipt!.gasUsed).to.be.lessThan(80_000_000n);
+      if (process.env.KANON_GAS_LOG) console.log(`      register largest: ${receipt!.gasUsed}`);
+      expect((await reg.dids.getDid(orgId)).doc.services[15].id).to.equal(fragment("as15"));
     });
   });
 
@@ -312,21 +334,8 @@ describe("KanonDidRegistry", function () {
     it("rotating to a largest document, then to another, each fits the 80M gas budget", async function () {
       skipUnderCoverage(this);
       const { dids } = reg;
-      const big = (seed: string): Doc => {
-        const vms = Array.from({ length: 16 }, (_, i) => vm(`${seed}${i}`, 4096, VmType.Multikey));
-        const ids = vms.map((m) => m.id);
-        return {
-          verificationMethods: vms,
-          authentication: ids,
-          assertionMethod: ids,
-          keyAgreement: ids,
-          capabilityInvocation: ids,
-          capabilityDelegation: ids,
-          services: Array.from({ length: 16 }, (_, i) => svc(`${seed}s${i}`, "t".repeat(64), "e".repeat(512))),
-        };
-      };
-      const first = await (await dids.connect(admin).updateDid(orgId, big("a"), { gasLimit: 100_000_000n })).wait();
-      const second = await (await dids.connect(admin).updateDid(orgId, big("b"), { gasLimit: 100_000_000n })).wait();
+      const first = await (await dids.connect(admin).updateDid(orgId, largestDoc("a"), { gasLimit: 100_000_000n })).wait();
+      const second = await (await dids.connect(admin).updateDid(orgId, largestDoc("b"), { gasLimit: 100_000_000n })).wait();
       for (const r of [first, second]) expect(r!.gasUsed).to.be.lessThan(80_000_000n);
       if (process.env.KANON_GAS_LOG) console.log(`      rotate to largest: ${first!.gasUsed}, largest to largest: ${second!.gasUsed}`);
       expect((await dids.getDid(orgId)).doc.verificationMethods[15].id).to.equal(fragment("b15"));
@@ -387,6 +396,83 @@ describe("KanonDidRegistry", function () {
     it("validates the new document", async function () {
       await expect(reg.dids.connect(admin).updateDid(orgId, { ...validDoc(), authentication: [fragment("nope")] }))
         .to.be.revertedWithCustomError(reg.dids, "UnknownVerificationMethod");
+    });
+  });
+
+  describe("document history", function () {
+    it("DidDocumentSet carries each full document and its version, and previousChange chains back to registerDid", async function () {
+      const { dids, roles } = reg;
+      const event = dids.interface.getEvent("DidDocumentSet");
+      const coder = ethers.AbiCoder.defaultAbiCoder();
+      const docs: Doc[] = [
+        validDoc(),
+        { ...validDoc(), verificationMethods: [vm("key-1"), vm("key-2"), vm("pq", 2592, VmType.Multikey)], assertionMethod: [fragment("pq")] },
+        { ...validDoc(), services: [svc("didcomm"), svc("web", "LinkedDomains", "https://district.example")] },
+      ];
+      expect(await dids.versionOf(orgId)).to.deep.equal([0n, 0n]);
+      const blocks: bigint[] = [];
+      for (const [i, doc] of docs.entries()) {
+        const tx = i === 0 ? dids.connect(admin).registerDid(orgId, doc) : dids.connect(admin).updateDid(orgId, doc);
+        const receipt = (await (await tx).wait())!;
+        const logs = receipt.logs.filter((log) => log.topics[0] === event.topicHash).map((log) => dids.interface.parseLog(log)!);
+        expect(logs.length).to.equal(1);
+        const { args } = logs[0];
+        expect(args.orgId).to.equal(orgId);
+        expect(args.version).to.equal(BigInt(i + 1));
+        expect(args.previousChange).to.equal(i === 0 ? 0n : blocks[i - 1]);
+        expect(coder.encode([event.inputs[3]], [args.doc])).to.equal(coder.encode([event.inputs[3]], [doc]));
+        blocks.push(BigInt(receipt.blockNumber));
+        expect(await dids.versionOf(orgId)).to.deep.equal([BigInt(i + 1), blocks[i]]);
+        if (i === 0) {
+          await expect(dids.connect(roles.governance).setDidStatus(orgId, Status.APPROVED)).to.not.emit(dids, "DidDocumentSet");
+          expect(await dids.versionOf(orgId)).to.deep.equal([1n, blocks[0]]);
+        }
+      }
+
+      let { latestVersion: version, changed: block } = await dids.versionOf(orgId);
+      const walked: Doc[] = [];
+      while (block !== 0n) {
+        const logs = await dids.queryFilter(dids.filters.DidDocumentSet(orgId), Number(block), Number(block));
+        const log = logs.find((l) => l.args.version === version)!;
+        walked.unshift(log.args.doc);
+        [version, block] = [version - 1n, log.args.previousChange];
+      }
+      expect(walked.map((d) => coder.encode([event.inputs[3]], [d]))).to.deep.equal(docs.map((d) => coder.encode([event.inputs[3]], [d])));
+    });
+
+    it("one block can hold several DidDocumentSet, and the walk picks each by version", async function () {
+      const { dids } = reg;
+      const docs: Doc[] = [validDoc(), { ...validDoc(), services: [] }, { ...validDoc(), keyAgreement: [] }];
+      const signer = dids.connect(admin);
+      const gas = { gasLimit: 5_000_000n };
+      const sent: ContractTransactionResponse[] = [];
+      await ethers.provider.send("evm_setAutomine", [false]);
+      try {
+        sent.push(await signer.registerDid(orgId, docs[0], gas));
+        for (const doc of docs.slice(1)) sent.push(await signer.updateDid(orgId, doc, gas));
+        await ethers.provider.send("evm_mine", []);
+      } finally {
+        await ethers.provider.send("evm_setAutomine", [true]);
+      }
+      const receipts = await Promise.all(sent.map(async (tx) => (await tx.wait())!));
+      const head = BigInt(receipts[0].blockNumber);
+      expect(receipts.map((r) => BigInt(r.blockNumber))).to.deep.equal([head, head, head]);
+      expect(await dids.versionOf(orgId)).to.deep.equal([3n, head]);
+
+      let { latestVersion: version, changed: block } = await dids.versionOf(orgId);
+      const walked: [bigint, bigint][] = [];
+      while (block !== 0n) {
+        const logs = await dids.queryFilter(dids.filters.DidDocumentSet(orgId), Number(block), Number(block));
+        expect(logs.length).to.equal(3);
+        const log = logs.find((l) => l.args.version === version)!;
+        walked.push([log.args.version, log.args.previousChange]);
+        [version, block] = [version - 1n, log.args.previousChange];
+      }
+      expect(walked).to.deep.equal([
+        [3n, head],
+        [2n, head],
+        [1n, 0n],
+      ]);
     });
   });
 
@@ -536,6 +622,16 @@ describe("KanonDidRegistry", function () {
       expect(slot).to.equal("0x19f1caba4fb405c99cf28ac98695af6a6db8e13e2373ab361ce68179cba3d000");
       expect(await storageAt(reg.dids, slot)).to.equal(addressWord(await reg.orgs.getAddress()));
       expect(BigInt(await storageAt(reg.dids, slotOffset(slot, 2)))).to.equal(1n);
+    });
+
+    it("keeps each DidStorage field at its documented offset", async function () {
+      const slot = erc7201Slot("kanon.v2.KanonDidRegistry");
+      const at = (offset: number): string =>
+        ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(["bytes16", "uint256"], [orgId, BigInt(slot) + BigInt(offset)]));
+      const receipt = (await (await reg.dids.connect(admin).registerDid(orgId, validDoc())).wait())!;
+      expect(BigInt(await storageAt(reg.dids, at(1)))).to.equal(2n);
+      expect(BigInt(await storageAt(reg.dids, at(3)))).to.equal(1n);
+      expect(BigInt(await storageAt(reg.dids, at(4)))).to.equal(BigInt(receipt.blockNumber));
     });
   });
 });
