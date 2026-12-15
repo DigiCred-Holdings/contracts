@@ -19,7 +19,7 @@ contract MockKanonNrVerifier is IKanonNrVerifier {
         IS_DEV = isDev;
     }
 
-    function accept(uint256[8] calldata proof, uint256[6] calldata pub) external {
+    function accept(uint256[8] calldata proof, uint256[7] calldata pub) external {
         accepted = keccak256(abi.encode(proof, pub));
     }
 
@@ -31,7 +31,7 @@ contract MockKanonNrVerifier is IKanonNrVerifier {
         uint256[2] calldata a,
         uint256[2][2] calldata b,
         uint256[2] calldata c,
-        uint256[6] calldata pub
+        uint256[7] calldata pub
     ) external view returns (bool) {
         if (reverts) revert MockRevert();
         uint256[8] memory proof = [a[0], a[1], b[0][0], b[0][1], b[1][0], b[1][1], c[0], c[1]];

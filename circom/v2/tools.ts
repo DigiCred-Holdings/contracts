@@ -54,25 +54,38 @@ interface Holder {
   attrs: string[];
 }
 
+interface EntryPath {
+  index: number;
+  leaf: string;
+  issuedAt: string;
+  revokedAt: string;
+  pathElements: string[];
+}
+
+export interface Presentation {
+  holderIndex: number;
+  leafIndex: number;
+  asOf: string;
+  revealMask: number[];
+  predicateTriples: [number, number, string][];
+  revealDigest: string;
+  nonce: string;
+  tagSalt: string;
+  presentationTag: string;
+  publicSignals: string[];
+}
+
 export interface Vectors {
   credDefFelt: { credDefFelt: string };
   holders: Holder[];
   tree: {
-    steps: { op: string; root: string; leaves?: string[]; indices?: number[] }[];
-    final: { root: string; livePaths: { index: number; leaf: string; pathElements: string[] }[] };
+    steps: { op: string; time: number; root: string; leaves?: string[]; indices?: number[] }[];
+    final: { root: string; livePaths: EntryPath[]; revokedPaths: EntryPath[] };
   };
-  presentation: {
-    holderIndex: number;
-    leafIndex: number;
-    revealMask: number[];
-    predicateTriples: [number, number, string][];
-    revealDigest: string;
-    nonce: string;
-    tagSalt: string;
-    presentationTag: string;
-    publicSignals: string[];
-  };
+  presentation: Presentation;
+  datedPresentation: Presentation;
   devProof?: DevProof;
+  datedDevProof?: DevProof;
 }
 
 export function sha256File(file: string): string {
@@ -118,7 +131,7 @@ async function finalize(out: string): Promise<void> {
     .version;
   const manifest: Manifest = {
     circuit: NAME,
-    circuitId: 1,
+    circuitId: 2,
     dev: true,
     vkeyHash,
     zkeySha256: sha256File(join(out, `${NAME}_DEV.zkey`)),
@@ -138,11 +151,10 @@ async function finalize(out: string): Promise<void> {
   writeFileSync(join(out, "manifest.json"), json);
 }
 
-export function presentationInput(v: Vectors): snarkjs.CircuitInput {
-  const pr = v.presentation;
+export function presentationInput(v: Vectors, pr: Presentation = v.presentation): snarkjs.CircuitInput {
   const holder = v.holders[pr.holderIndex];
-  const path = v.tree.final.livePaths.find((p) => p.index === pr.leafIndex);
-  if (!path) throw new Error(`no live path for leaf ${pr.leafIndex}`);
+  const path = [...v.tree.final.livePaths, ...v.tree.final.revokedPaths].find((p) => p.index === pr.leafIndex);
+  if (!path) throw new Error(`no path for leaf ${pr.leafIndex}`);
   return {
     root: v.tree.final.root,
     credDefFelt: v.credDefFelt.credDefFelt,
@@ -150,6 +162,9 @@ export function presentationInput(v: Vectors): snarkjs.CircuitInput {
     revealDigest: pr.revealDigest,
     presentationTag: pr.presentationTag,
     tagSalt: pr.tagSalt,
+    asOf: pr.asOf,
+    issuedAt: path.issuedAt,
+    revokedAt: path.revokedAt,
     lsLo: holder.lsLo,
     lsHi: holder.lsHi,
     blind: holder.blind,
@@ -174,35 +189,48 @@ export async function solidityCallData(proof: snarkjs.Groth16Proof, pub: string[
   return { proof: [...raw[0], ...raw[1].flat(), ...raw[2]].map(dec), pub: raw[3].map(dec) };
 }
 
-async function fixture(out: string, vectorsFile: string): Promise<void> {
-  const text = readFileSync(vectorsFile, "utf8");
-  const vectors = JSON.parse(text) as Vectors;
+async function prove(out: string, vectors: Vectors, pr: Presentation, description: string): Promise<DevProof> {
   const manifest = JSON.parse(readFileSync(join(out, "manifest.json"), "utf8")) as Manifest;
   const vkey = JSON.parse(readFileSync(join(out, manifest.files.vkey), "utf8")) as snarkjs.VerificationKey;
   const { proof, publicSignals } = await snarkjs.groth16.fullProve(
-    presentationInput(vectors),
+    presentationInput(vectors, pr),
     join(out, manifest.files.wasm),
     join(out, manifest.files.zkey),
   );
-  if (JSON.stringify(publicSignals) !== JSON.stringify(vectors.presentation.publicSignals)) {
-    throw new Error("public signals differ from presentation.publicSignals");
+  if (JSON.stringify(publicSignals) !== JSON.stringify(pr.publicSignals)) {
+    throw new Error("public signals differ from the vectors");
   }
   if (!(await snarkjs.groth16.verify(vkey, publicSignals, proof))) throw new Error("fixture proof does not verify");
-  const devProof: DevProof = {
-    description:
-      "Dev Groth16 proof for presentation (holder and leaf 5 under tree.final.root). Written by contracts/circom/v2/build.sh. Valid only for the dev verifier with this vkeyHash. solidity.proof is [a0, a1, b00, b01, b10, b11, c0, c1].",
+  return {
+    description: `${description} Written by contracts/circom/v2/build.sh. Valid only for the dev verifier with this vkeyHash. solidity.proof is [a0, a1, b00, b01, b10, b11, c0, c1].`,
     circuitId: manifest.circuitId,
     dev: manifest.dev,
     vkeyHash: manifest.vkeyHash,
     zkeySha256: manifest.zkeySha256,
-    holderIndex: vectors.presentation.holderIndex,
-    leafIndex: vectors.presentation.leafIndex,
+    holderIndex: pr.holderIndex,
+    leafIndex: pr.leafIndex,
     publicSignals,
     proof,
     solidity: await solidityCallData(proof, publicSignals),
     vkey,
   };
-  writeAtomic(vectorsFile, JSON.stringify({ ...vectors, devProof }, null, 2) + "\n");
+}
+
+async function fixture(out: string, vectorsFile: string): Promise<void> {
+  const vectors = JSON.parse(readFileSync(vectorsFile, "utf8")) as Vectors;
+  const devProof = await prove(
+    out,
+    vectors,
+    vectors.presentation,
+    "Dev Groth16 proof for presentation (holder and leaf 5 under tree.final.root, asOf NOW).",
+  );
+  const datedDevProof = await prove(
+    out,
+    vectors,
+    vectors.datedPresentation,
+    "Dev Groth16 proof for datedPresentation (holder and leaf 1, revoked after asOf).",
+  );
+  writeAtomic(vectorsFile, JSON.stringify({ ...vectors, devProof, datedDevProof }, null, 2) + "\n");
 }
 
 export function pinnedCircuitSource(manifest: Manifest, vkeyText: string): string {

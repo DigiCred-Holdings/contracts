@@ -27,7 +27,7 @@ The config hash (keccak256 of the config with its keys sorted) goes into the dep
 | `pauserOwners` | The Safe's signers. `getOwners()` must return exactly these, in any order. |
 | `pauserThreshold` | Signatures the Safe needs, from 1 to the number of signers, 2 or more when `production` is `true`. `getThreshold()` must return it. |
 | `devVerifier` | `true` lets a dev network take the dev KNR-2 verifier (`IS_DEV() == true`). Must be `false` when `production` is `true`. |
-| `verifierVkeyHash` | The `VKEY_HASH` the KNR-2 verifier must have: the keccak256 of the verification key's `vkey.json`. 55056 takes the dev setup's `0x5ffefe758dfc7e4cb68a6a11cd8c6b8cedb3a40afb9548f89af638fa68522dfa`. 55055 takes the trusted setup ceremony's, from its published transcript, and refuses the dev one. The build, `circom/v2/manifest.json` and the deployed verifier must all have it. |
+| `verifierVkeyHash` | The `VKEY_HASH` the KNR-2 verifier must have: the keccak256 of the verification key's `vkey.json`. 55056 takes the dev setup's `0xa84663dd6f791fdc076c1266bc529f7d22bef416e1db79d925c354d2f5f427f9`. 55055 takes the trusted setup ceremony's, from its published transcript, and refuses the dev one. The build, `circom/v2/manifest.json` and the deployed verifier must all have it. |
 | `kanon` | The Kanon root governance. Fields below. |
 | `vdrs` | The VDRs, deployed in this order. At least one. |
 | `removeAfterDeploy` | Other deployers that the Kanon proposal of handover step 6 (`docs/v2/OPERATIONS.md` section 8) removes together with the deploy key, like a one-off key that deployed the pauser Safe. 55055 lists `0xFEB5f8f56f2BfA7299B309446BE7CE07C5F11849`. Keep it empty on a chain without an allowlist. |

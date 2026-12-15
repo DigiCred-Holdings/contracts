@@ -88,10 +88,13 @@ template KanonNonRevocationV2(depth, nAttr, nPred) {
     signal input revealDigest;
     signal input presentationTag;
     signal input tagSalt;
+    signal input asOf;
 
     signal input lsLo;
     signal input lsHi;
     signal input blind;
+    signal input issuedAt;
+    signal input revokedAt;
     signal input attrs[nAttr];
     signal input revealMask[nAttr];
     signal input predIndex[nPred];
@@ -104,6 +107,7 @@ template KanonNonRevocationV2(depth, nAttr, nPred) {
     var HOLDER_TAG = 3;
     var PTAG_TAG = 4;
     var REVEAL_TAG = 5;
+    var ENTRY_TAG = 6;
 
     component loBits = Num2Bits(128);
     loBits.in <== lsLo;
@@ -125,8 +129,29 @@ template KanonNonRevocationV2(depth, nAttr, nPred) {
     lh.inputs[2] <== ah.out;
     lh.inputs[3] <== hc.out;
 
+    // 64 bit ranges keep LessThan sound and make issuedAt + revokedAt * 2^64 open only one way
+    component issuedBits = Num2Bits(64);
+    issuedBits.in <== issuedAt;
+    component revokedBits = Num2Bits(64);
+    revokedBits.in <== revokedAt;
+    component asOfBits = Num2Bits(64);
+    asOfBits.in <== asOf;
+    component issued = LessEqThan(64);
+    issued.in[0] <== issuedAt;
+    issued.in[1] <== asOf;
+    issued.out === 1;
+    component live = LessThan(64);
+    live.in[0] <== asOf;
+    live.in[1] <== revokedAt;
+    live.out === 1;
+
+    component eh = Poseidon(3);
+    eh.inputs[0] <== ENTRY_TAG;
+    eh.inputs[1] <== lh.out;
+    eh.inputs[2] <== issuedAt + revokedAt * (1 << 64);
+
     component mr = MerkleRoot(depth);
-    mr.leaf <== lh.out;
+    mr.leaf <== eh.out;
     mr.index <== leafIndex;
     for (var i = 0; i < depth; i++) mr.pathElements[i] <== pathElements[i];
     mr.root === root;
@@ -170,4 +195,4 @@ template KanonNonRevocationV2(depth, nAttr, nPred) {
     pt.out === presentationTag;
 }
 
-component main {public [root, credDefFelt, nonce, revealDigest, presentationTag, tagSalt]} = KanonNonRevocationV2(24, 16, 2);
+component main {public [root, credDefFelt, nonce, revealDigest, presentationTag, tagSalt, asOf]} = KanonNonRevocationV2(24, 16, 2);

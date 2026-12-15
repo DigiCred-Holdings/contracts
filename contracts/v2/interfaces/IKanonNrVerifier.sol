@@ -7,7 +7,7 @@ interface IKanonNrVerifier {
         uint256[2] calldata a,
         uint256[2][2] calldata b,
         uint256[2] calldata c,
-        uint256[6] calldata pub
+        uint256[7] calldata pub
     ) external view returns (bool);
 
     /// keccak256 of the verification_key.json bytes the contract was generated from.

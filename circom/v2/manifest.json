@@ -1,12 +1,12 @@
 {
   "circuit": "kanon_nonrev_v2",
-  "circuitId": 1,
+  "circuitId": 2,
   "dev": true,
-  "vkeyHash": "0x5ffefe758dfc7e4cb68a6a11cd8c6b8cedb3a40afb9548f89af638fa68522dfa",
-  "zkeySha256": "b4ff92a5241515957b01f205e73183dffd51b7d5d15b8dc233ddc00726fc6b48",
-  "wasmSha256": "15e9e4e411d699344e1a8d82e25d0506656dc13e7166d8e2645bda79a37c1b99",
-  "r1csSha256": "4fa36c83fd3c2883e572e10ead1c45eee36f8e2d01a63e6de79919c7b9dd9ce6",
-  "circomSha256": "788e604b4b230dcbd34004c9e3548ffd808990d5642362c8eb40e1cb7748aca5",
+  "vkeyHash": "0xa84663dd6f791fdc076c1266bc529f7d22bef416e1db79d925c354d2f5f427f9",
+  "zkeySha256": "b16e5f310f089074245aafeb680169b99cb0cd5cd1ce26e821b898524b5d1804",
+  "wasmSha256": "a9837366a4eb7f24e4c38f1d7d5f189f7b4628b976a7c53d9f9a5bf538f53601",
+  "r1csSha256": "78f61e049dd3daef6d5cd38d73fa87998b30cbb6d8576f72b087ea480a0dd5d8",
+  "circomSha256": "d5ee08ff262e3376efdd54b48903f364017f703b0fcee0cf0cc4641fe7076136",
   "files": {
     "zkey": "kanon_nonrev_v2_DEV.zkey",
     "wasm": "kanon_nonrev_v2_js/kanon_nonrev_v2.wasm",
@@ -15,8 +15,8 @@
   },
   "compiler": "circom2@0.2.23 (circom 2.2.3) --O2",
   "snarkjs": "0.7.6",
-  "constraints": 9694,
-  "wires": 9731,
-  "publicInputs": 6,
-  "privateInputs": 66
+  "constraints": 10272,
+  "wires": 10307,
+  "publicInputs": 7,
+  "privateInputs": 68
 }

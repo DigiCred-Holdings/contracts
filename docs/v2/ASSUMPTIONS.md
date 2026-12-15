@@ -54,6 +54,7 @@ Requirement ids (BC, GOV, ORC, ...) refer to the v0.1 doc.
 | No separate schema to issuer to cred def association record (SCH-003/004, CDF-005). The grant holds the approval date. The explorer builds per schema lists from events. A grant only gates `registerCredDef`. Revoking or suspending it never affects issued credentials. | final (Dave, 27 Nov 2026) |
 | Cred def stores the full AnonCreds `value` on chain plus its keccak hash. `type` is always `CL`. `schemaVersion` and `revocationAddress` are dropped. The issuer comes from the caller's org, never from the submitted JSON. | final (Dave ok'd CDF-002, 27 Nov 2026) |
 | Revocation is KNR-2 (`docs/v2/REVOCATION.md`), one registry per cred def, the cred def points to it, no accumulators or tails files, issuers revoke in any status. | pending Dave (items in REVOCATION.md section 12) |
+| The revocation list keeps the block time of each insert and revoke in public, and those are the dates that count when a verifier asks about a past moment. There are no issuer-set dates. | final (Dave, 16 Dec 2026) |
 | Field size caps on every string and bytes field, since gas is free. Each cap must fit one transaction in a 100M gas budget with 20% headroom. That budget is not the 55055 block limit, which is higher (see Rollout). The cred def value cap is 96 KiB, which fits a CL value (never with a `revocation` key) for 125 short attribute names. | final |
 
 ## Governance

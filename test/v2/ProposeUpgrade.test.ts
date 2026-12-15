@@ -1,5 +1,5 @@
 import { expect } from "chai";
-import hre, { ethers, upgrades } from "hardhat";
+import hre, { ethers, network, upgrades } from "hardhat";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -70,6 +70,17 @@ describe("v2 propose-upgrade", () => {
       expect(await proxyRole(resolver, address)).to.deep.equal({ contract, label: `VDR wyedu ${field}` });
     }
     expect(await proxyRole(resolver, await kanon.timelock.getAddress())).to.equal(null);
+
+    const revocations = await vdr.registries.revocationRegistry.getAddress();
+    const revocationsNext = await (await ethers.deployContract("KanonRevocationRegistry")).getAddress();
+    const upgrade = { contract: "KanonRevocationRegistry" as const, proxy: revocations, implementation: revocationsNext, commit: COMMIT, resolver };
+    expect((await buildUpgradeProposal(upgrade)).targets).to.deep.equal([revocations]);
+    const undated = await ethers.provider.getCode(await upgrades.erc1967.getImplementationAddress(did));
+    const running = await upgrades.erc1967.getImplementationAddress(revocations);
+    const dated = await ethers.provider.getCode(running);
+    await network.provider.send("hardhat_setCode", [running, undated]);
+    await expect(buildUpgradeProposal(upgrade)).to.be.rejectedWith(/keeps a revocation list without dates and can't be upgraded/);
+    await network.provider.send("hardhat_setCode", [running, dated]);
   });
 
   it("refuses an upgrade whose proxy does not run the build of the upgrade-refs release the layout was checked against", async () => {

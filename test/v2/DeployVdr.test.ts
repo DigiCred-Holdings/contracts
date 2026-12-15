@@ -58,7 +58,7 @@ describe("v2 deployVdr", function () {
     expect((await info.governance()).timelock).to.equal(await vdr.timelock.getAddress());
 
     const revocations = vdr.registries.revocationRegistry as unknown as KanonRevocationRegistry;
-    expect(await revocations.verifierOf(1)).to.equal(await verifier.getAddress());
+    expect(await revocations.verifierOf(2)).to.equal(await verifier.getAddress());
     expect(await revocations.graceSeconds()).to.equal(BigInt(DEFAULT_GRACE_SECONDS));
     expect(await kanon.hasher.hash([2n, 0n, 0n])).to.equal(
       13234400070188801104792523922697988244748411503422448631147834118387475842488n,

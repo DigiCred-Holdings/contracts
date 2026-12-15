@@ -12,7 +12,9 @@ import {IKanonRevocationRegistry} from "../interfaces/IKanonRevocationRegistry.s
 
 /// KNR-2 depth 24 Poseidon tree per cred def, docs/v2/REVOCATION.md section 2.3.
 contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry {
-    /// @custom:storage-location erc7201:kanon.v2.KanonRevocationRegistry
+    /// The undated registry used kanon.v2.KanonRevocationRegistry. Its tree can't be read as dated entries, so this one
+    /// never shares its storage.
+    /// @custom:storage-location erc7201:kanon.v2.KanonRevocationRegistry.dated
     struct RevocationStorage {
         IKanonOrgRegistry orgs;
         IKanonDidRegistry dids;
@@ -23,8 +25,9 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         mapping(uint32 => IKanonNrVerifier) verifiers;
         uint256[25] zeros;
         mapping(bytes32 => Registry) regs;
-        // key (level << 32) | index. 0 reads as the zero subtree of that level.
+        // key (level << 32) | index, level 0 holds entry hashes. 0 reads as the zero subtree of that level.
         mapping(bytes32 => mapping(uint256 => uint256)) nodes;
+        mapping(bytes32 => mapping(uint256 => Entry)) entries;
         // never cleared on revoke, so a revoked leaf can't come back
         mapping(bytes32 => mapping(uint256 => uint32)) leafIndexPlusOne;
         mapping(bytes32 => mapping(uint256 => uint64)) rootEpochPlusOne;
@@ -34,8 +37,8 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         mapping(bytes32 => mapping(uint64 => uint64)) epochGraceEndsAt;
     }
 
-    // keccak256(abi.encode(uint256(keccak256("kanon.v2.KanonRevocationRegistry")) - 1)) & ~bytes32(uint256(0xff))
-    bytes32 private constant STORAGE_SLOT = 0x6cd4abae97d6eb822b7d24578134fd25713d714d603cbd5d230e2c8f5383bc00;
+    // keccak256(abi.encode(uint256(keccak256("kanon.v2.KanonRevocationRegistry.dated")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 private constant STORAGE_SLOT = 0xab7a48ed124c9da8dfbea957fdbc2e2cac6832e65d2f4a2682c27886efe61e00;
 
     /// BN254 scalar field, the circom and snarkjs field.
     uint256 internal constant P = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
@@ -43,7 +46,12 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
     uint256 internal constant Q = 21888242871839275222246405745257275088696311157297823662689037894645226208583;
     uint8 public constant DEPTH = 24;
     uint256 public constant NODE_TAG = 2;
-    uint256 public constant MAX_INSERT = 256;
+    uint256 public constant ENTRY_TAG = 6;
+    /// revokedAt of an entry that is not revoked.
+    uint64 public constant LIVE = type(uint64).max;
+    /// asOf of verifyNonRevocation. Every recorded revocation time is below it, so only a LIVE entry passes.
+    uint64 public constant NOW = type(uint64).max - 1;
+    uint256 public constant MAX_INSERT = 128;
     uint256 public constant MAX_REVOKE = 32;
     uint64 public constant MAX_GRACE_SECONDS = 600;
     uint256 public constant CHUNK_BITS = 8;
@@ -52,6 +60,7 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
     uint256 public constant MIN_VERIFY_GAS = 400_000;
     uint256 private constant CAPACITY = 1 << 24;
     uint256 private constant CHUNK_COUNT = 1 << 16;
+    uint32 private constant DATED_CIRCUIT = 2;
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -83,9 +92,9 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         }
         s.graceSeconds = graceSeconds_;
         emit GraceSecondsSet(0, graceSeconds_);
-        _setVerifier(s, 1, verifier);
-        s.activeCircuit = 1;
-        emit ActiveCircuitSet(0, 1);
+        _setVerifier(s, DATED_CIRCUIT, verifier);
+        s.activeCircuit = DATED_CIRCUIT;
+        emit ActiveCircuitSet(0, DATED_CIRCUIT);
     }
 
     function insertLeaves(bytes16 issuerOrgId, bytes16 credDefId, uint256[] calldata leaves)
@@ -105,6 +114,7 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         if (uint256(firstIndex) + n > CAPACITY) revert RegistryFull(firstIndex, n);
 
         mapping(uint256 => uint256) storage nodes = s.nodes[key];
+        mapping(uint256 => Entry) storage entries = s.entries[key];
         mapping(uint256 => uint32) storage seen = s.leafIndexPlusOne[key];
         uint256[] memory dirty = new uint256[](n);
         for (uint256 i = 0; i < n; ++i) {
@@ -114,7 +124,9 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
             if (prior != 0) revert DuplicateLeaf(leaf, prior - 1);
             uint32 index = firstIndex + uint32(i);
             seen[leaf] = index + 1;
-            nodes[index] = leaf;
+            Entry memory entry = Entry(leaf, uint64(block.timestamp), LIVE);
+            entries[index] = entry;
+            nodes[index] = _entryHash(s.hasher, entry);
             dirty[i] = index;
             emit LeafInserted(key, index, leaf);
         }
@@ -135,12 +147,14 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         uint32 next = reg.nextIndex;
 
         mapping(uint256 => uint256) storage nodes = s.nodes[key];
+        mapping(uint256 => Entry) storage entries = s.entries[key];
         uint256[] memory dirty = new uint256[](n);
         for (uint256 i = 0; i < n; ++i) {
             uint32 index = indices[i];
             if (index >= next) revert IndexOutOfRange(index, next);
-            if (nodes[index] == 0) continue;
-            delete nodes[index];
+            if (entries[index].revokedAt != LIVE) continue;
+            entries[index].revokedAt = uint64(block.timestamp);
+            nodes[index] = _entryHash(s.hasher, entries[index]);
             _insertSorted(dirty, changed, index);
             ++changed;
             emit LeafRevoked(key, index);
@@ -159,41 +173,31 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         view
         returns (VerifyResult)
     {
-        RevocationStorage storage s = _s();
-        // slither-disable-next-line unused-return
-        (, bytes16 revRegId) = s.credDefs.revocationOf(issuerOrgId, credDefId);
-        if (revRegId == bytes16(0)) return VerifyResult.NOT_REVOCABLE;
-        bytes32 key = KanonTypes.key(issuerOrgId, credDefId);
-        Registry storage reg = s.regs[key];
-        if (!reg.exists) return VerifyResult.NO_REGISTRY;
-        if (!_inField(p)) return VerifyResult.INPUT_OUT_OF_FIELD;
-        if (!_acceptable(s, reg, key, p.root)) return VerifyResult.ROOT_NOT_ACCEPTED;
-        IKanonNrVerifier verifier = s.verifiers[reg.circuit];
-        if (address(verifier) == address(0)) return VerifyResult.NO_VERIFIER;
-        uint256[6] memory pub = [p.root, _credDefFelt(key), p.nonce, p.revealDigest, p.presentationTag, p.tagSalt];
-        uint256[8] calldata w = p.proof;
-        // an invalid curve point also burns all forwarded gas, so gas left after the call can't tell OOG apart
-        uint256 left = gasleft();
-        if (left < MIN_VERIFY_GAS) revert InsufficientVerifyGas(left, MIN_VERIFY_GAS);
-        try verifier.verifyProof([w[0], w[1]], [[w[2], w[3]], [w[4], w[5]]], [w[6], w[7]], pub) returns (bool ok) {
-            return ok ? VerifyResult.OK : VerifyResult.PROOF_INVALID;
-        } catch {
-            return VerifyResult.PROOF_INVALID;
-        }
+        return _verify(issuerOrgId, credDefId, NOW, p);
+    }
+
+    function verifyNonRevocationAt(bytes16 issuerOrgId, bytes16 credDefId, uint64 asOf, NonRevocationProof calldata p)
+        external
+        view
+        returns (VerifyResult)
+    {
+        // slither-disable-next-line timestamp
+        if (asOf == 0 || asOf >= block.timestamp) return VerifyResult.INVALID_AS_OF;
+        return _verify(issuerOrgId, credDefId, asOf, p);
     }
 
     function isRootAcceptable(bytes16 issuerOrgId, bytes16 credDefId, uint256 root) external view returns (bool) {
         RevocationStorage storage s = _s();
         bytes32 key = KanonTypes.key(issuerOrgId, credDefId);
-        return _acceptable(s, s.regs[key], key, root);
+        return _acceptable(s, s.regs[key], key, root, NOW);
     }
 
     function registryOf(bytes16 issuerOrgId, bytes16 credDefId) external view returns (Registry memory) {
         return _s().regs[KanonTypes.key(issuerOrgId, credDefId)];
     }
 
-    function leafAt(bytes16 issuerOrgId, bytes16 credDefId, uint32 index) external view returns (uint256) {
-        return _s().nodes[KanonTypes.key(issuerOrgId, credDefId)][index];
+    function entryAt(bytes16 issuerOrgId, bytes16 credDefId, uint32 index) external view returns (Entry memory) {
+        return _s().entries[KanonTypes.key(issuerOrgId, credDefId)][index];
     }
 
     function leafIndexOf(bytes16 issuerOrgId, bytes16 credDefId, uint256 leaf) external view returns (bool found, uint32 index) {
@@ -214,6 +218,7 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         view
         returns (
             uint256[256] memory leaves,
+            uint256[256] memory times,
             uint256[16] memory upperSiblings,
             uint256 root,
             uint64 revEpoch,
@@ -226,7 +231,9 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         mapping(uint256 => uint256) storage nodes = s.nodes[key];
         uint256 base = uint256(chunkIndex) << CHUNK_BITS;
         for (uint256 i = 0; i < 256; ++i) {
-            leaves[i] = nodes[base + i];
+            Entry memory entry = s.entries[key][base + i];
+            leaves[i] = entry.leaf;
+            times[i] = _times(entry);
         }
         for (uint256 level = CHUNK_BITS; level < DEPTH; ++level) {
             // slither-disable-next-line incorrect-exp
@@ -234,7 +241,7 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
             upperSiblings[level - CHUNK_BITS] = _read(nodes, level, sibling, s.zeros[level]);
         }
         Registry storage reg = s.regs[key];
-        return (leaves, upperSiblings, _rootOf(s, reg), reg.revEpoch, reg.nextIndex);
+        return (leaves, times, upperSiblings, _rootOf(s, reg), reg.revEpoch, reg.nextIndex);
     }
 
     function credDefFelt(bytes16 issuerOrgId, bytes16 credDefId) external pure returns (uint256) {
@@ -280,6 +287,35 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         uint32 from = s.activeCircuit;
         s.activeCircuit = circuit;
         emit ActiveCircuitSet(from, circuit);
+    }
+
+    function _verify(bytes16 issuerOrgId, bytes16 credDefId, uint64 asOf, NonRevocationProof calldata p)
+        private
+        view
+        returns (VerifyResult)
+    {
+        RevocationStorage storage s = _s();
+        // slither-disable-next-line unused-return
+        (, bytes16 revRegId) = s.credDefs.revocationOf(issuerOrgId, credDefId);
+        if (revRegId == bytes16(0)) return VerifyResult.NOT_REVOCABLE;
+        bytes32 key = KanonTypes.key(issuerOrgId, credDefId);
+        Registry storage reg = s.regs[key];
+        if (!reg.exists) return VerifyResult.NO_REGISTRY;
+        if (!_inField(p)) return VerifyResult.INPUT_OUT_OF_FIELD;
+        if (!_acceptable(s, reg, key, p.root, asOf)) return VerifyResult.ROOT_NOT_ACCEPTED;
+        IKanonNrVerifier verifier = s.verifiers[reg.circuit];
+        if (address(verifier) == address(0)) return VerifyResult.NO_VERIFIER;
+        uint256[7] memory pub =
+            [p.root, _credDefFelt(key), p.nonce, p.revealDigest, p.presentationTag, p.tagSalt, uint256(asOf)];
+        uint256[8] calldata w = p.proof;
+        // an invalid curve point also burns all forwarded gas, so gas left after the call can't tell OOG apart
+        uint256 left = gasleft();
+        if (left < MIN_VERIFY_GAS) revert InsufficientVerifyGas(left, MIN_VERIFY_GAS);
+        try verifier.verifyProof([w[0], w[1]], [[w[2], w[3]], [w[4], w[5]]], [w[6], w[7]], pub) returns (bool ok) {
+            return ok ? VerifyResult.OK : VerifyResult.PROOF_INVALID;
+        } catch {
+            return VerifyResult.PROOF_INVALID;
+        }
     }
 
     function _requireIssuer(RevocationStorage storage s, bytes16 issuerOrgId, bytes16 credDefId) private view {
@@ -340,7 +376,7 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         }
     }
 
-    function _acceptable(RevocationStorage storage s, Registry storage reg, bytes32 key, uint256 root)
+    function _acceptable(RevocationStorage storage s, Registry storage reg, bytes32 key, uint256 root, uint64 asOf)
         private
         view
         returns (bool)
@@ -349,7 +385,10 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         if (e == 0) return false;
         uint64 epoch = e - 1;
         if (epoch == reg.revEpoch) return true;
-        // epoch < revEpoch here, and start times only grow, so a leaf revoked at t is in no accepted root after t + grace.
+        // an older root does not know the revoke that ended its epoch, so it only speaks for times before it
+        // slither-disable-next-line timestamp
+        if (asOf != NOW && asOf >= s.epochStartedAt[key][epoch + 1]) return false;
+        // epoch < revEpoch here, and start times only grow, so a leaf revoked at t is live in no accepted root after t + grace.
         // A grace cut applies at once, a raise only to later revokes.
         uint256 endsAt = uint256(s.epochStartedAt[key][epoch + 1]) + s.graceSeconds;
         uint256 endsAtRevoke = s.epochGraceEndsAt[key][epoch + 1];
@@ -378,6 +417,14 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
             if (p.proof[i] >= Q) return false;
         }
         return true;
+    }
+
+    function _entryHash(IPoseidonT4 hasher, Entry memory entry) private view returns (uint256) {
+        return hasher.hash([ENTRY_TAG, entry.leaf, _times(entry)]);
+    }
+
+    function _times(Entry memory entry) private pure returns (uint256) {
+        return uint256(entry.issuedAt) | (uint256(entry.revokedAt) << 64);
     }
 
     function _insertSorted(uint256[] memory arr, uint256 len, uint256 value) private pure {

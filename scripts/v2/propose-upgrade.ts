@@ -134,6 +134,16 @@ export async function proxyRole(resolverAddress: string, proxy: string): Promise
   return null;
 }
 
+/** A revocation list without dates can't become one with dates in place, and the new code would not see the old list. */
+async function requireDatedList(proxy: string): Promise<void> {
+  const registry = await ethers.getContractAt("KanonRevocationRegistry", proxy);
+  const dated = await registry.LIVE().then(
+    () => true,
+    () => false,
+  );
+  if (!dated) throw new Error(`${proxy} keeps a revocation list without dates and can't be upgraded, deploy a new VDR stack`);
+}
+
 export async function buildUpgradeProposal(r: UpgradeRequest): Promise<UpgradeProposal> {
   const fqn = UPGRADEABLE[r.contract];
   if (fqn === undefined) throw new Error(`unknown contract ${String(r.contract)}, expected one of ${Object.keys(UPGRADEABLE).join(", ")}`);
@@ -145,6 +155,7 @@ export async function buildUpgradeProposal(r: UpgradeRequest): Promise<UpgradePr
   const role = await proxyRole(r.resolver, proxy);
   if (role === null) throw new Error(`${proxy} is not the resolver ${r.resolver} or the info or a registry of a VDR registered in it`);
   if (role.contract !== r.contract) throw new Error(`${proxy} is the ${role.label}, a ${role.contract}, not a ${r.contract}`);
+  if (r.contract === "KanonRevocationRegistry") await requireDatedList(proxy);
   const current = await implementationOf(proxy);
   if (current === null) throw new Error(`${proxy} has no ERC-1967 implementation`);
   const ref = r.ref ?? null;

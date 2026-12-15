@@ -8,15 +8,16 @@ Scheme name: KNR-2, Kanon non-revocation v2. It is a hardened rebuild of Vinay's
 
 - AnonCreds cred defs are always registered without a `revocation` key. ACA-Py and wallets never create a `CL_ACCUM` rev reg, a tails file or a status list. Stock `anoncreds-rs` sees a non-revocable credential.
 - Each revocable cred def has exactly one revocation registry. The cred def record stores its `revRegId`, set in the same `registerCredDef` call and never changed (Dave: "cred def point to the revocation registry", "one rev reg per cred def").
-- The registry is a depth 24 Poseidon Merkle tree held fully in contract storage. The contract computes every root itself. The issuer inserts one leaf per credential and revokes by leaf index (the leaf becomes 0). The issuer never sends a root or a path.
+- The registry is a depth 24 Poseidon Merkle tree held fully in contract storage. The contract computes every root itself. The issuer inserts one leaf per credential and revokes by leaf index. The tree keeps each leaf with the block time it was inserted and, once revoked, the block time of the revoke. The issuer never sends a root, a path or a date.
 - The leaf commits to the cred def, the credential's AnonCreds `encoded` attribute values, and a holder commitment `Poseidon(3, linkSecretLo, linkSecretHi, blind)`. The holder sends only the commitment to the issuer, inside the AnonCreds credential request `entropy` field.
 - At presentation the Kanon wallet module makes a Groth16 proof that it knows the opening of a live leaf under an acceptable root, that the leaf's attributes give exactly the reveal mask, revealed values and predicate results of the CL proof, and a per-presentation tag tied to its link secret, the verifier's nonce and a holder salt.
-- The verifier recomputes the reveal digest from the CL proof itself and checks the SNARK with one read-only `eth_call` to `verifyNonRevocation`. The check is mandatory for every revocable `did:kanon` cred def. It is not opt-in.
-- Freshness is by revocation epoch. Inserts never make a root stale. A root stays accepted until `graceSeconds` (default 60) after the first revoke that follows it, and later revokes never shorten that. So a revoked leaf is in no accepted root `graceSeconds` after its own revoke block. The verifier also refuses an RPC whose head is more than 30 s old.
+- The same proof answers "not revoked now" or "no revocation recorded as of one past moment". The verifier's own saved request says which. A failed check for now never falls back to a past moment.
+- The verifier recomputes the reveal digest from the CL proof itself and checks the SNARK with one read-only `eth_call` to `verifyNonRevocation`, or `verifyNonRevocationAt` for a past moment. The check is mandatory for every revocable `did:kanon` cred def. It is not opt-in.
+- Freshness is by revocation epoch. Inserts never make a root stale. A root stays accepted until `graceSeconds` (default 60) after the first revoke that follows it, and later revokes never shorten that. So a revoked leaf is live in no accepted root `graceSeconds` after its own revoke block. The verifier also refuses an RPC whose head is more than 30 s old.
 - Issuers can revoke in any org or cred def status, and while the contracts are paused (Dave: suspended or archived issuers must still revoke). An org that is not APPROVED can't insert leaves, so a SUSPENDED or ARCHIVED district keeps revoking but issues no new revocable credentials, and its past credentials keep verifying (Dave, 30 Nov 2026). The district is the org, so a closed school changes nothing on chain. Wallets only read RPC.
 - Mode A, v1 Mode B contracts, `kanonCredId`, `kanonZkSig`, the issuer BabyJubjub key and the EdDSA check are gone.
 
-Measured with `bash circom/v2/build.sh` (see `circom/v2/manifest.json`): the circuit in section 4 compiles to 9,694 constraints and 9,731 wires (circom2 0.2.23, `--O2`), with 6 public and 66 private inputs, so it fits a 2^14 ptau. The dev zkey is 8.67 MB and the wasm 6.81 MB. snarkjs 0.7.6 under Node proves in 316 to 445 ms on an Apple silicon dev laptop. Using A's link secret on B's leaf fails at witness generation, and changing the public salt makes `groth16.verify` return false (`npm run test:circuit`). The gas table in section 2 was an early bench with a linked PoseidonT4. The deployed hasher is checked by the `gas` tests in `test/v2/KanonRevocationRegistry.test.ts` (`KANON_GAS_LOG=1` prints the numbers).
+Measured with `bash circom/v2/build.sh` (see `circom/v2/manifest.json`): the circuit in section 4 compiles to 10,272 constraints and 10,307 wires (circom2 0.2.23, `--O2`), with 7 public and 68 private inputs, so it fits a 2^14 ptau. The dev zkey is 8.98 MB and the wasm 6.82 MB. snarkjs 0.7.6 under Node proves in 355 to 440 ms on an Apple silicon dev laptop. Using A's link secret on B's leaf fails at witness generation, and changing the public salt makes `groth16.verify` return false (`npm run test:circuit`). The gas table in section 2 was an early bench with a linked PoseidonT4. The deployed hasher is checked by the `gas` tests in `test/v2/KanonRevocationRegistry.test.ts` (`KANON_GAS_LOG=1` prints the numbers).
 
 ## 2. On-chain contracts
 
@@ -47,7 +48,7 @@ interface IKanonNrVerifier {
         uint256[2] calldata a,
         uint256[2][2] calldata b,
         uint256[2] calldata c,
-        uint256[6] calldata pub
+        uint256[7] calldata pub
     ) external view returns (bool);
 
     /// keccak256 of the verification_key.json bytes the contract was generated from.
@@ -68,6 +69,7 @@ pragma solidity 0.8.24;
 
 import {IKanonNrVerifier} from "./IKanonNrVerifier.sol";
 
+/// KNR-2, docs/v2/REVOCATION.md section 2.3.
 /// Rev reg id text: did:kanon:<vdr>:org:<issuerOrgId>/anoncreds/v0/REV_REG_DEF/<revRegId>.
 /// The tree for a cred def is keyed by credDefKey = KanonTypes.key(issuerOrgId, credDefId).
 interface IKanonRevocationRegistry {
@@ -80,6 +82,14 @@ interface IKanonRevocationRegistry {
         uint64 revEpochStartedAt;
         uint64 createdAt;
         uint256 root;
+    }
+
+    /// Times are unix seconds of the insert and revoke blocks. revokedAt is LIVE until the leaf is revoked.
+    /// Level 0 of the tree holds Poseidon(ENTRY_TAG, leaf, issuedAt + revokedAt * 2^64).
+    struct Entry {
+        uint256 leaf;
+        uint64 issuedAt;
+        uint64 revokedAt;
     }
 
     /// proof is [a0, a1, b00, b01, b10, b11, c0, c1] in Solidity calldata order, as snarkjs
@@ -100,12 +110,14 @@ interface IKanonRevocationRegistry {
         INPUT_OUT_OF_FIELD,
         ROOT_NOT_ACCEPTED,
         NO_VERIFIER,
-        PROOF_INVALID
+        PROOF_INVALID,
+        INVALID_AS_OF
     }
 
     error NotOrgMember(bytes16 orgId, address caller);
     error OrgNotApproved(bytes16 orgId);
     error MissingCapability(bytes16 orgId);
+    error DidNotApproved(bytes16 orgId);
     error CredDefNotFound(bytes16 issuerOrgId, bytes16 credDefId);
     error CredDefNotApproved(bytes16 issuerOrgId, bytes16 credDefId);
     error NotRevocable(bytes16 issuerOrgId, bytes16 credDefId);
@@ -115,6 +127,7 @@ interface IKanonRevocationRegistry {
     error DuplicateLeaf(uint256 leaf, uint32 index);
     error RegistryFull(uint32 nextIndex, uint256 adding);
     error IndexOutOfRange(uint32 index, uint32 nextIndex);
+    error InvalidLevel(uint8 level);
     error InvalidGraceSeconds(uint64 value);
     error ZeroAddress();
     error VerifierAlreadySet(uint32 circuit);
@@ -132,48 +145,78 @@ interface IKanonRevocationRegistry {
     event VerifierSet(uint32 indexed circuit, address verifier, bytes32 vkeyHash, bool isDev);
     event ActiveCircuitSet(uint32 from, uint32 to);
 
-    /// whenNotPaused. Caller is a member of issuerOrgId. Org APPROVED with canIssue. Cred def APPROVED with
-    /// revRegId != 0. 1..MAX_INSERT leaves, each 0 < leaf < p and never seen before in this tree.
+    /// whenNotPaused. Caller is a member of issuerOrgId. Org APPROVED with canIssue, issuer DID APPROVED. Cred def
+    /// APPROVED with revRegId != 0. 1..MAX_INSERT leaves, each 0 < leaf < p and never seen before in this tree.
     /// Creates the registry on first use (pins circuit = activeCircuit). Returns the index of leaves[0].
     function insertLeaves(bytes16 issuerOrgId, bytes16 credDefId, uint256[] calldata leaves)
         external
         returns (uint32 firstIndex);
 
-    /// NOT pause gated. Caller is a member of issuerOrgId (any org status, any cred def status) or holds
-    /// GOVERNANCE_ROLE. 1..MAX_REVOKE indices, each < nextIndex. Already revoked indices are skipped.
+    /// NOT pause gated. Caller is a member of issuerOrgId (any org, DID or cred def status) or holds
+    /// GOVERNANCE_ROLE. 1..MAX_REVOKE indices, each < nextIndex. Already revoked indices are skipped and keep their
+    /// first date. The date is always the block time, the caller can't pick it.
     /// If at least one leaf changed: revEpoch++, revEpochStartedAt = block.timestamp. Returns the number changed.
     function revoke(bytes16 issuerOrgId, bytes16 credDefId, uint32[] calldata indices) external returns (uint32 changed);
 
-    /// credDefFelt is computed here, never taken from the caller.
+    /// Not revoked now: the proof must hold for NOW, which only a LIVE entry does.
+    /// credDefFelt is computed here, never taken from the caller. Cred def, org and DID status are VER-001's job.
+    /// Reverts InsufficientVerifyGas when the call has too little gas for the Groth16 check, so an under-funded
+    /// eth_call is an RPC failure and never PROOF_INVALID.
     function verifyNonRevocation(bytes16 issuerOrgId, bytes16 credDefId, NonRevocationProof calldata p)
         external
         view
         returns (VerifyResult);
 
+    /// No revocation recorded as of `asOf` (issuedAt <= asOf < revokedAt). INVALID_AS_OF unless
+    /// 0 < asOf < block.timestamp, so a block that can still revoke for that second never gets an answer. A root of an
+    /// older epoch is accepted within the grace and only when asOf is before the revoke that ended its epoch.
+    function verifyNonRevocationAt(bytes16 issuerOrgId, bytes16 credDefId, uint64 asOf, NonRevocationProof calldata p)
+        external
+        view
+        returns (VerifyResult);
+
+    /// The root rule of verifyNonRevocation.
     function isRootAcceptable(bytes16 issuerOrgId, bytes16 credDefId, uint256 root) external view returns (bool);
     function registryOf(bytes16 issuerOrgId, bytes16 credDefId) external view returns (Registry memory);
-    function leafAt(bytes16 issuerOrgId, bytes16 credDefId, uint32 index) external view returns (uint256);
-    /// Where `leaf` was inserted, also after revoke. Lets an issuer recover an index after a lost receipt while inserts are refused.
+    /// For issuers. It shows the RPC which index the caller cares about, so holders read dates from chunk().
+    function entryAt(bytes16 issuerOrgId, bytes16 credDefId, uint32 index) external view returns (Entry memory);
+    /// Where `leaf` was inserted, also after it was revoked. Lets an issuer recover an index after a lost receipt
+    /// while inserts are refused (paused, SUSPENDED).
     function leafIndexOf(bytes16 issuerOrgId, bytes16 credDefId, uint256 leaf) external view returns (bool found, uint32 index);
+
+    /// Level 0 is the entry hashes, level DEPTH is the root. Unset nodes read as the zero subtree hash of their level.
     function nodeAt(bytes16 issuerOrgId, bytes16 credDefId, uint8 level, uint32 index) external view returns (uint256);
 
-    /// Leaves [chunkIndex * 256, chunkIndex * 256 + 255] and the 16 siblings above the chunk (levels 8..23),
+    /// Entries [chunkIndex * 256, chunkIndex * 256 + 255] as `leaves` and `times` (issuedAt + revokedAt * 2^64), both 0
+    /// where nothing was inserted, and the 16 siblings above the chunk (levels 8..23),
     /// read in one call so they are consistent with `root`.
     function chunk(bytes16 issuerOrgId, bytes16 credDefId, uint32 chunkIndex)
         external
         view
-        returns (uint256[256] memory leaves, uint256[16] memory upperSiblings, uint256 root, uint64 revEpoch, uint32 nextIndex);
+        returns (
+            uint256[256] memory leaves,
+            uint256[256] memory times,
+            uint256[16] memory upperSiblings,
+            uint256 root,
+            uint64 revEpoch,
+            uint32 nextIndex
+        );
 
     function credDefFelt(bytes16 issuerOrgId, bytes16 credDefId) external pure returns (uint256);
     function zeroRoot() external view returns (uint256);
+    /// The registries and hasher this one reads, set once at initialize.
+    function dependencies() external view returns (address orgs, address dids, address credDefs, address hasher);
     function graceSeconds() external view returns (uint64);
     function activeCircuit() external view returns (uint32);
     function verifierOf(uint32 circuit) external view returns (address);
 
     /// CONFIG_ROLE. 0..MAX_GRACE_SECONDS.
     function setGraceSeconds(uint64 seconds_) external;
-    /// CONFIG_ROLE. Write-once per circuit.
+
+    /// CONFIG_ROLE. Write-once per circuit. A verifier with IS_DEV() true is refused outside chains 31337 and 55056,
+    /// here and in initialize.
     function setVerifier(uint32 circuit, IKanonNrVerifier verifier) external;
+
     /// CONFIG_ROLE. The circuit must have a verifier. Only registries created afterwards use it.
     function setActiveCircuit(uint32 circuit) external;
 }
@@ -183,9 +226,10 @@ Implementation:
 
 ```solidity
 contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry {
-    /// @custom:storage-location erc7201:kanon.v2.KanonRevocationRegistry
+    /// @custom:storage-location erc7201:kanon.v2.KanonRevocationRegistry.dated
     struct RevocationStorage {
         IKanonOrgRegistry orgs;
+        IKanonDidRegistry dids;
         IKanonCredDefRegistry credDefs;
         IPoseidonT4 hasher;
         uint64 graceSeconds;
@@ -193,7 +237,8 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
         mapping(uint32 => IKanonNrVerifier) verifiers;
         uint256[25] zeros;
         mapping(bytes32 => Registry) regs;
-        mapping(bytes32 => mapping(uint256 => uint256)) nodes;       // (level << 32) | index, 0 = zero subtree
+        mapping(bytes32 => mapping(uint256 => uint256)) nodes;       // (level << 32) | index, level 0 = entry hashes, 0 = zero subtree
+        mapping(bytes32 => mapping(uint256 => Entry)) entries;
         mapping(bytes32 => mapping(uint256 => uint32)) leafIndexPlusOne;
         mapping(bytes32 => mapping(uint256 => uint64)) rootEpochPlusOne;
         mapping(bytes32 => mapping(uint64 => uint64)) epochStartedAt;  // revoke time that started each epoch > 0
@@ -203,7 +248,10 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
     uint256 internal constant P = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
     uint8 public constant DEPTH = 24;
     uint256 public constant NODE_TAG = 2;
-    uint256 public constant MAX_INSERT = 256;
+    uint256 public constant ENTRY_TAG = 6;
+    uint64 public constant LIVE = type(uint64).max;      // revokedAt of an entry that is not revoked
+    uint64 public constant NOW = type(uint64).max - 1;   // asOf of verifyNonRevocation
+    uint256 public constant MAX_INSERT = 128;
     uint256 public constant MAX_REVOKE = 32;
     uint64 public constant MAX_GRACE_SECONDS = 600;
     uint256 public constant CHUNK_BITS = 8;
@@ -212,6 +260,7 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
     function initialize(
         Roles calldata roles,
         IKanonOrgRegistry orgs,
+        IKanonDidRegistry dids,
         IKanonCredDefRegistry credDefs,
         IPoseidonT4 hasher,
         IKanonNrVerifier verifier,
@@ -222,31 +271,40 @@ contract KanonRevocationRegistry is KanonRegistryBase, IKanonRevocationRegistry 
 
 `P` is the BN254 scalar field order (the circom and snarkjs field). The contract and every client use this one constant, and the vectors pin it.
 
+Entries and dates:
+
+- Level 0 of the tree holds `entry = Poseidon(ENTRY_TAG, leaf, issuedAt + revokedAt * 2^64)`, both times in unix seconds below 2^64. An index nobody inserted holds 0.
+- `issuedAt` is the block time of the `insertLeaves`. `revokedAt` is `LIVE` (2^64 - 1) until the block time of the `revoke` replaces it. The contract takes both from the block, so an issuer can't backdate or postdate either one. The recorded time is the date that counts (final, Dave, 16 Dec 2026). If a licence stops being valid on 5 June and the revoke is recorded on 8 June, the holder can still prove "no revocation recorded" for 6 June.
+- An entry answers for a moment `asOf` when `issuedAt <= asOf < revokedAt`. The issue second passes, the revoke second fails. An entry inserted and revoked in one block passes for no moment.
+- `NOW` (2^64 - 2) is the `asOf` of `verifyNonRevocation`. Only a `LIVE` entry is above it.
+- `verifyNonRevocationAt(asOf)` needs `0 < asOf < block.timestamp`, otherwise `INVALID_AS_OF`. The head's own second is refused, so no block that can still record a revoke for that second is ever used to answer for it.
+- The dates come from `chunk()`, which a wallet reads anyway. `entryAt` is for issuers, since it shows the RPC the exact index.
+- This is a fresh deploy only. A registry from before the dates keeps leaves where this one keeps entry hashes, so reading it in place would make every old credential unprovable and every revoke of one a silent no-op. The storage namespace is therefore a new one (`kanon.v2.KanonRevocationRegistry.dated`): the storage layout check fails against a release without dates, `propose-upgrade.ts` refuses a proxy whose registry has no `LIVE()`, and a proxy upgraded anyway reverts on every insert, revoke and check.
+
 Rules:
 
-- `initialize` sets `zeros[0] = 0`, `zeros[i] = hasher.hash([NODE_TAG, zeros[i-1], zeros[i-1]])`, `verifiers[1] = verifier`, `activeCircuit = 1`, `graceSeconds = graceSeconds_` (deploy default 60). Passing the first verifier in `initialize` means no timelock proposal is needed before the first revocable cred def, since `scripts/v2/deploy.ts` grants `CONFIG` straight to the Kanon timelock.
+- `initialize` sets `zeros[0] = 0`, `zeros[i] = hasher.hash([NODE_TAG, zeros[i-1], zeros[i-1]])`, `verifiers[2] = verifier`, `activeCircuit = 2` (circuit 1 was the one without dates and is never registered here), `graceSeconds = graceSeconds_` (deploy default 60). Passing the first verifier in `initialize` means no timelock proposal is needed before the first revocable cred def, since `scripts/v2/deploy.ts` grants `CONFIG` straight to the Kanon timelock.
 - `zeroRoot()` returns `zeros[24]`. The vector file pins it (KNR-2 scratch: 4246502362692190979724870399051092888131299617337206362676313193849720805667).
-- `insertLeaves` reads `credDefs.revocationOf(issuerOrgId, credDefId)` (section 3), never `getCredDef`, which would copy the whole 96 KiB `value` into memory. On first use it writes `regs[key] = {exists: true, circuit: activeCircuit, createdAt: now, root: zeros[24]}`, sets `rootEpochPlusOne[zeros[24]] = 1` and emits `RevocationRegistryCreated`. Leaves go to slots `nextIndex..nextIndex+n-1` and parents are rebuilt level by level, so a batch costs about `2n + 24` hashes. Then `rootEpochPlusOne[root] = revEpoch + 1`, one `LeafInserted` per leaf and one `RootUpdated`.
+- `insertLeaves` reads `credDefs.revocationOf(issuerOrgId, credDefId)` (section 3), never `getCredDef`, which would copy the whole 96 KiB `value` into memory. On first use it writes `regs[key] = {exists: true, circuit: activeCircuit, createdAt: now, root: zeros[24]}`, sets `rootEpochPlusOne[zeros[24]] = 1` and emits `RevocationRegistryCreated`. Entries go to slots `nextIndex..nextIndex+n-1` and parents are rebuilt level by level, so a batch costs about `3n + 24` hashes. Then `rootEpochPlusOne[root] = revEpoch + 1`, one `LeafInserted` per leaf and one `RootUpdated`.
 - `DuplicateLeaf` uses `leafIndexPlusOne`, which is never cleared on revoke. A batcher retry after a lost receipt reverts instead of adding a second copy, and a revoked leaf can never be re-inserted.
-- `revoke` recomputes each index's path from stored siblings and writes the touched nodes. After the batch, if `changed > 0`: `revEpoch += 1`, `revEpochStartedAt = block.timestamp`, `epochStartedAt[key][revEpoch] = block.timestamp`, `revokedCount += changed`, `rootEpochPlusOne[root] = revEpoch + 1`, one `LeafRevoked` per changed index and one `RootUpdated`.
-- `isRootAcceptable`: `e = rootEpochPlusOne[key][root]`, false when `e == 0`. With `epoch = e - 1`, true when `epoch == revEpoch`, or when `block.timestamp <= min(epochGraceEndsAt[key][epoch + 1], epochStartedAt[key][epoch + 1] + graceSeconds)`. `revoke` writes both for the epoch it starts. Start times only grow, so a leaf revoked at time t is in no accepted root after `t + graceSeconds`, and a burst of revokes (a bulk revoke split into `MAX_REVOKE` chunks, or one revoke per block) never cuts the grace of an older root.
-- `verifyNonRevocation`, in order: `revocationOf` gives `revRegId == 0` then `NOT_REVOCABLE`. `!regs[key].exists` then `NO_REGISTRY`. Any of `root, nonce, revealDigest, presentationTag, tagSalt` or the 8 proof words `>= P` then `INPUT_OUT_OF_FIELD`. `!isRootAcceptable` then `ROOT_NOT_ACCEPTED`. `verifiers[reg.circuit] == 0` then `NO_VERIFIER`. Then, if `gasleft() < MIN_VERIFY_GAS`, revert `InsufficientVerifyGas`, because below that the pairing precompile fails as a false return and a valid proof would read as `PROOF_INVALID`. Then `try verifier.verifyProof(a, b, c, [root, credDefFelt, nonce, revealDigest, presentationTag, tagSalt])`. False or a revert gives `PROOF_INVALID`. Cred def and org status are not checked here, because VER-001 does that.
+- `revoke` writes the block time into each entry that is still `LIVE`, recomputes its path from stored siblings and writes the touched nodes. An index that is already revoked is skipped and keeps its first date. After the batch, if `changed > 0`: `revEpoch += 1`, `revEpochStartedAt = block.timestamp`, `epochStartedAt[key][revEpoch] = block.timestamp`, `revokedCount += changed`, `rootEpochPlusOne[root] = revEpoch + 1`, one `LeafRevoked` per changed index and one `RootUpdated`.
+- `isRootAcceptable`: `e = rootEpochPlusOne[key][root]`, false when `e == 0`. With `epoch = e - 1`, true when `epoch == revEpoch`, or when `block.timestamp <= min(epochGraceEndsAt[key][epoch + 1], epochStartedAt[key][epoch + 1] + graceSeconds)`. `revoke` writes both for the epoch it starts. Start times only grow, so a leaf revoked at time t is live in no accepted root after `t + graceSeconds`, and a burst of revokes (a bulk revoke split into `MAX_REVOKE` chunks, or one revoke per block) never cuts the grace of an older root.
+- The root rule for a past moment is tighter. The root of the current epoch is always fine, because it holds every date. An older root is accepted only within the same grace and only when `asOf < epochStartedAt[key][epoch + 1]`, the time of the revoke that ended its epoch. That root does not know about that revoke, so without this rule a credential revoked at t could be shown as fine for a moment after t during the grace.
+- `verifyNonRevocationAt` first gives `INVALID_AS_OF` unless `0 < asOf < block.timestamp`, and then runs the same steps as `verifyNonRevocation` with the rule above and `asOf` as the last public input.
+- `verifyNonRevocation`, in order: `revocationOf` gives `revRegId == 0` then `NOT_REVOCABLE`. `!regs[key].exists` then `NO_REGISTRY`. Any of `root, nonce, revealDigest, presentationTag, tagSalt` or the 8 proof words `>= P` then `INPUT_OUT_OF_FIELD`. `!isRootAcceptable` then `ROOT_NOT_ACCEPTED`. `verifiers[reg.circuit] == 0` then `NO_VERIFIER`. Then, if `gasleft() < MIN_VERIFY_GAS`, revert `InsufficientVerifyGas`, because below that the pairing precompile fails as a false return and a valid proof would read as `PROOF_INVALID`. Then `try verifier.verifyProof(a, b, c, [root, credDefFelt, nonce, revealDigest, presentationTag, tagSalt, NOW])`. False or a revert gives `PROOF_INVALID`. Cred def and org status are not checked here, because VER-001 does that.
 - `credDefFelt(org, credDef) = uint256(KanonTypes.key(org, credDef)) % P`.
 - `setVerifier` (and `initialize`) requires a non-zero address, `VerifierAlreadySet` if one exists, refuses `IS_DEV() == true` with `DevVerifierNotAllowed` unless the chain id is 31337 or 55056, and emits the verifier's `VKEY_HASH()` and `IS_DEV()`. `IS_DEV` is self-reported, so this only stops an honest mistake, not a hostile CONFIG proposal (the same timelock can upgrade the registry). Existing trees keep their pinned circuit, so a circuit change never strands holders. The Credo integration tests rotate the circuit, issue on both and verify one presentation that mixes them.
 - Not pause gated: `revoke` and all views. Pause gated: `insertLeaves`. That is the single `whenNotPaused` modifier, so moving it is a one-line change (`pending Dave`).
 - Capacity is 2^24 = 16,777,216 leaves per cred def (final, Dave, 30 Nov 2026). Reaching it means a new cred def.
 
-Gas (early bench, hardhat Cancun, linked PoseidonT4, see section 1 for the tests that measure the deployed hasher):
+Gas (hardhat Cancun, deployed hasher, `KANON_GAS_LOG=1`, with the dates):
 
 | Operation | Gas |
 |---|---|
-| insert 1 leaf | 2,716,935 |
-| insert 100 leaves | 14,796,532 (148k per leaf) |
-| insert 200 leaves | 27,964,475 (140k per leaf) |
-| revoke 1 index | 2,272,352 |
-| revoke 10 indices | 20,510,616 |
-| Groth16 `verifyProof`, 5 public inputs, as a tx | 242,442 (one more input adds about 6k) |
-| `chunk()` as `eth_call` | about 0.6M |
+| insert 128 leaves into an empty list | 37,880,782 (296k per leaf) |
+| revoke 32 indices spread over the whole list | 61,091,273 |
+| revoke 32 indices in one chunk | 13,381,338 |
+| `chunk()` as `eth_call`, 128 leaves in the chunk | 1,438,052 |
 
 The chain is zero gas. Batch sizes are set so one transaction fits a 100M gas budget with 20 percent headroom (`ASSUMPTIONS.md`), not the 55055 block limit, which is higher. So tests assert `MAX_INSERT` and `MAX_REVOKE` batches stay under 80M with the deployed hasher. If the external call overhead pushes `MAX_REVOKE = 32` over, lower the constant. Verifiers pay nothing because `verifyNonRevocation` is only used through `eth_call`.
 
@@ -319,7 +377,7 @@ Breaking changes, flagged: the `CredDef` struct, `registerCredDef` signature, `C
 
 ## 4. Circuit
 
-File: `contracts/circom/v2/kanon_nonrev_v2.circom`. Template `KanonNonRevocationV2(depth = 24, nAttr = 16, nPred = 2)`. Source of truth: that file, sha256 `788e604b4b230dcbd34004c9e3548ffd808990d5642362c8eb40e1cb7748aca5` (`circomSha256` in `circom/v2/manifest.json`).
+File: `contracts/circom/v2/kanon_nonrev_v2.circom`. Template `KanonNonRevocationV2(depth = 24, nAttr = 16, nPred = 2)`. Source of truth: that file, sha256 `d5ee08ff262e3376efdd54b48903f364017f703b0fcee0cf0cc4641fe7076136` (`circomSha256` in `circom/v2/manifest.json`).
 
 Public inputs, declared in this order (snarkjs public signal order follows declaration order, and a test pins it):
 
@@ -331,21 +389,23 @@ Public inputs, declared in this order (snarkjs public signal order follows decla
 | 3 | `revealDigest` | binds the CL statement (mask, revealed values, predicates) |
 | 4 | `presentationTag` | same for every Kanon SNARK in one presentation |
 | 5 | `tagSalt` | random, chosen by the holder per presentation |
+| 6 | `asOf` | the moment asked about in unix seconds, or `NOW` (2^64 - 2). The contract sets it |
 
-Private inputs: `lsLo`, `lsHi` (the AnonCreds link secret split into 128-bit limbs), `blind`, `attrs[16]`, `revealMask[16]`, `predIndex[2]`, `predOp[2]`, `predThr[2]`, `leafIndex`, `pathElements[24]`.
+Private inputs: `lsLo`, `lsHi` (the AnonCreds link secret split into 128-bit limbs), `blind`, `issuedAt`, `revokedAt`, `attrs[16]`, `revealMask[16]`, `predIndex[2]`, `predOp[2]`, `predThr[2]`, `leafIndex`, `pathElements[24]`.
 
-Domain tags: `LEAF_TAG = 1`, `NODE_TAG = 2`, `HOLDER_TAG = 3`, `PTAG_TAG = 4`, `REVEAL_TAG = 5`.
+Domain tags: `LEAF_TAG = 1`, `NODE_TAG = 2`, `HOLDER_TAG = 3`, `PTAG_TAG = 4`, `REVEAL_TAG = 5`, `ENTRY_TAG = 6`.
 
 Constraints:
 
 1. `Num2Bits(128)` on `lsLo` and on `lsHi`.
 2. `holderCommit = Poseidon(HOLDER_TAG, lsLo, lsHi, blind)`.
 3. `attrHash = Poseidon16(attrs)`. `leaf = Poseidon(LEAF_TAG, credDefFelt, attrHash, holderCommit)`.
-4. Membership: `Num2Bits(24)(leafIndex)`, each level `Poseidon(NODE_TAG, left, right)` with left and right chosen by the index bit. The result must equal `root`.
-5. Each `revealMask[i]` is boolean. `masked[i] = revealMask[i] * attrs[i]`. `maskNum = Bits2Num(16)(revealMask)`.
-6. Each predicate slot: `op` in {0 none, 1 GE, 2 LE} (forced by `isLe * (isLe - 1) === 0` with `isLe = op - active`). The selected attribute uses the exactly-one-match selector (`hits === 1`, so `predIndex` must be in 0..15). For an active slot, the selected value and `thr` are range-checked with `Num2Bits(32)` and compared with `LessThan(32)`. GE fails when `x < thr`, LE fails when `x > thr`. A predicate on a hashed (non-integer) attribute cannot pass the range check.
-7. `revealDigest === Poseidon(REVEAL_TAG, maskNum, Poseidon16(masked), Poseidon6(predIndex[0], predOp[0], predThr[0], predIndex[1], predOp[1], predThr[1]))`.
-8. `presentationTag === Poseidon(PTAG_TAG, lsLo, lsHi, nonce, tagSalt)`.
+4. Dates: `Num2Bits(64)` on `issuedAt`, `revokedAt` and `asOf`, then `issuedAt <= asOf` and `asOf < revokedAt`. `entry = Poseidon(ENTRY_TAG, leaf, issuedAt + revokedAt * 2^64)`. The range checks come first, so the packed word opens only one way and the comparisons can't wrap.
+5. Membership of `entry`: `Num2Bits(24)(leafIndex)`, each level `Poseidon(NODE_TAG, left, right)` with left and right chosen by the index bit. The result must equal `root`.
+6. Each `revealMask[i]` is boolean. `masked[i] = revealMask[i] * attrs[i]`. `maskNum = Bits2Num(16)(revealMask)`.
+7. Each predicate slot: `op` in {0 none, 1 GE, 2 LE} (forced by `isLe * (isLe - 1) === 0` with `isLe = op - active`). The selected attribute uses the exactly-one-match selector (`hits === 1`, so `predIndex` must be in 0..15). For an active slot, the selected value and `thr` are range-checked with `Num2Bits(32)` and compared with `LessThan(32)`. GE fails when `x < thr`, LE fails when `x > thr`. A predicate on a hashed (non-integer) attribute cannot pass the range check.
+8. `revealDigest === Poseidon(REVEAL_TAG, maskNum, Poseidon16(masked), Poseidon6(predIndex[0], predOp[0], predThr[0], predIndex[1], predOp[1], predThr[1]))`.
+9. `presentationTag === Poseidon(PTAG_TAG, lsLo, lsHi, nonce, tagSalt)`.
 
 Dropped from v1 `NonRevocation(26,16,1)`: the EdDSA-BabyJubjub issuer signature and key (only the issuer's own transactions write the tree, so membership already shows the issuer added the leaf), `credId`, the single `(disclosedIndex, disclosedValue)` pair and the dummy `challenge * challenge` constraint.
 
@@ -358,7 +418,7 @@ Encoding rule, shared by issuer, holder, verifier and the vectors:
 - Predicate triples are sorted ascending by `(slot, op, thr)` and padded with `(0, 0, 0)`.
 - `maskNum` bit i is slot i.
 
-Measured (this spec, circom2 0.2.23, `--O2`, snarkjs 0.7.5): 9,694 constraints, 9,731 wires, 6 public, 66 private, zkey 8,668,393 bytes, wasm 6,811,012 bytes, prove 316 to 445 ms in Node 22. v1 is 26,803 constraints.
+Measured (this spec, circom2 0.2.23, `--O2`, snarkjs 0.7.6): 10,272 constraints, 10,307 wires, 7 public, 68 private, zkey 8,979,269 bytes, wasm 6,817,751 bytes, prove 355 to 440 ms in Node 22. The phone witness graph (circom-witnesscalc `build-circuit` v0.1.1) gives the same witness as the wasm, but it doesn't check the constraints: for a false statement it still returns a witness and the proof made from it fails `groth16.verify`. So a wallet checks the dates first and verifies its own proof before sending it. v1 is 26,803 constraints.
 
 ### Trusted setup
 
@@ -398,7 +458,7 @@ The issuer is ACA-Py via CrMS and Traction, plugin `did_kanon/v2_0/revocation/`.
    - Before an `insertLeaves` is sent, each record in it is stored with `insert_unconfirmed = true`. The flag is cleared when the index is known, or when the insert was refused before the send or reverted on chain. A crash, a cancel or an RPC error after the send leaves the flag, and every RPC error after the send is a `KanonError` (`-32603` on the receipt poll is retried).
    - An error never ends the task. It backs off and retries while leaves are queued.
    - After a restart, queued leaves are picked up at startup for the base wallet, on a tenant's first plugin call, or by `POST /did-kanon/v2/revocation/flush`. A `committed` record whose credential went out before the leaf was built is rebuilt from the stored exchange.
-   - It flushes every `batch_interval_s` (default 5) or at 200 queued leaves, through `insertLeaves` (at most `MAX_INSERT`).
+   - It flushes every `batch_interval_s` (default 5) or at `MAX_INSERT` (128) queued leaves, through `insertLeaves`.
    - From the receipt's `LeafInserted` events it writes `index` and `state: active`, then emits `kanon::revocation::registered {cred_ex_id, index, tx}`.
    - On `DuplicateLeaf` it reads the existing index and marks the record active.
    - It re-reads the record before it stores the result. A record that was revoked meanwhile (by another writer, or while the receipt was outstanding) stays revoked, and the new index is revoked at once.
@@ -407,10 +467,11 @@ The issuer is ACA-Py via CrMS and Traction, plugin `did_kanon/v2_0/revocation/`.
    - It works while the org, the cred def or the contracts are SUSPENDED, ARCHIVED, REVOKED or paused.
    - A queued leaf may already be on chain. Revoke looks every queued leaf up with `leafIndexOf` and revokes the index it finds. A flagged leaf that is not there yet may sit in a pending insert, so revoke inserts just that leaf: on `DuplicateLeaf` it takes the index, on success it takes the new index, and either way it then sends `revoke`. An unflagged queued leaf that is not on chain, and a `committed` or `unbound` record, are marked revoked without a transaction.
    - When the client refuses that insert (VDR inactive, no key), the record is stored `revoked` with `insert_unconfirmed` kept and `error` "insert unconfirmed and writes refused, retry the revoke", and every other record in the call is still revoked. `insertLeaves` does not check the VDR, so a pending insert can still land, and a retry resolves it. The batcher never inserts a revoked record.
-   - A revoke of an already revoked record checks `leafAt(index)` and sends `revoke` again if the leaf is live.
-   - Retries are safe because `revoke` skips zero leaves.
+   - A revoke of an already revoked record checks `entryAt(index)` and sends `revoke` again if its `revokedAt` is `LIVE`.
+   - Retries are safe because `revoke` skips entries that are already revoked, so a retry never moves the date.
+   - The recorded date is the block time of this transaction. There is no way to send another date, so the issuer revokes as soon as it decides to.
 6. Reissue. `POST /did-kanon/v2/revocation/reissue {cred_ex_id}` revokes the old index before the new offer goes out. This narrows the self-mixing residual (section 8).
-7. Status. `GET /did-kanon/v2/revocation/{cred_ex_id}` returns `{index, leaf, state, txs, onChainLeafIsZero}`. `GET /did-kanon/v2/revocation/registry/{cred_def_id}` returns `registryOf`.
+7. Status. `GET /did-kanon/v2/revocation/{cred_ex_id}` returns `{index, leaf, state, txs, issuedAt, revokedAt}`, with `revokedAt` null while the entry is live. `GET /did-kanon/v2/revocation/registry/{cred_def_id}` returns `registryOf`.
 8. CrMS follow-up (digicred-crms, separate PR): the cred def flag, the revoke button calls the plugin route by `cred_ex_id` instead of ACA-Py `/revocation/revoke`, and proof requests go through the prepare helper (section 7).
 
 The issuer writes only with its existing org member key. No BabyJubjub key, no tails server, no off-chain tree.
@@ -425,8 +486,8 @@ The holder is a Credo wallet with the Kanon module (`packages/credo-5` and `pack
    - It stores a `GenericRecord` `{credDefId, blind, linkSecretId, commitment, requestNonce: credentialRequestMetadata.nonce, startBlock: latest - 10}`, which is included in wallet export.
    - For other cred defs it delegates to the inner service.
 2. Store. The wrapped `storeCredential` matches the record by request nonce and links it to the credential id in credential metadata `_kanon/revocation`. It then computes the leaf from the stored `encoded` values.
-3. Activate. It scans `LeafInserted` filtered only by the `credDefKey` topic, from `startBlock` forward in pages of 5000 blocks (the live RPC cap), until it finds its leaf and gets the index. It checks the leaf in `chunk(index >> 8)`, not `leafAt(index)`, so the RPC never sees the exact index. The checkpoint only moves up to the head the scan really reached. Until then the credential shows "activating". If nothing appears after 1 hour, it shows "revocation registration failed" and keeps the error for support, but it keeps scanning new blocks, so a leaf mined late (a chain stall, an issuer backlog) still activates. Only a credential that never got a leaf (`credDefMismatch`, `unsupportedCredential`) is final. Deleting the credential deletes this record.
-4. Sync. On app open, on a timer (default 10 min) and before every proof, it reads `registryOf` and `chunk(index >> 8)` at one `blockTag`, rebuilds the path, and checks the path gives the returned root. A zero leaf means the credential shows as revoked. Revoked is not final in the wallet: an explicit sync and the next proof read it again, so one wrong RPC answer cannot brick a live credential (the verifier decides on its own read anyway). A stored index whose chunk slot holds another leaf (`leafMismatch`) is dropped, and activation runs again from the request's start block. If the RPC head is more than `MAX_HEAD_LAG_SECONDS` (30) old, the sync fails with `staleHead` and keeps the stored state, so the wallet shows "Kanon RPC behind" instead of a proof the verifier rejects as `kanon_rev_stale`. This catches a lagging RPC, not a lying one.
+3. Activate. It scans `LeafInserted` filtered only by the `credDefKey` topic, from `startBlock` forward in pages of 5000 blocks (the live RPC cap), until it finds its leaf and gets the index. It checks the leaf in `chunk(index >> 8)`, not `entryAt(index)`, so the RPC never sees the exact index. The checkpoint only moves up to the head the scan really reached. Until then the credential shows "activating". If nothing appears after 1 hour, it shows "revocation registration failed" and keeps the error for support, but it keeps scanning new blocks, so a leaf mined late (a chain stall, an issuer backlog) still activates. Only a credential that never got a leaf (`credDefMismatch`, `unsupportedCredential`) is final. Deleting the credential deletes this record.
+4. Sync. On app open, on a timer (default 10 min) and before every proof, it reads `registryOf` and `chunk(index >> 8)` at one `blockTag`, computes the 256 entry hashes from `leaves` and `times`, rebuilds the path, and checks the path gives the returned root. Its own slot gives `issuedAt` and `revokedAt`. A `revokedAt` other than `LIVE` means the credential shows as revoked, with that time. The wallet keeps a revoked credential, because it can still answer for a past moment. Revoked is not final in the wallet: an explicit sync and the next proof read it again, so one wrong RPC answer cannot brick a live credential (the verifier decides on its own read anyway). A stored index whose chunk slot holds another leaf (`leafMismatch`) is dropped, and activation runs again from the request's start block. If the RPC head is more than `MAX_HEAD_LAG_SECONDS` (30) old, the sync fails with `staleHead` and keeps the stored state, so the wallet shows "Kanon RPC behind" instead of a proof the verifier rejects as `kanon_rev_stale`. This catches a lagging RPC, not a lying one.
 5. Selection. `KanonAnonCredsProofFormatService` extends `AnonCredsProofFormatService` and is registered in `V2ProofProtocol({ proofFormats })`.
    - `getCredentialsForRequest` and `selectCredentialsForRequest` strip the `kanon_nonrev` referent before calling super, then add `selfAttestedAttributes.kanon_nonrev = "pending"`. This avoids the throw in auto-selection (`AnonCredsProofFormatService.js:197-198` in 0.5.19) and hides the field from wallet UIs.
    - `acceptProposal` adds the referent, because the stock one copies the holder's proposal, which never has it. `shouldAutoRespondToProposal` and `shouldAutoRespondToRequest` compare proposal and request without it.
@@ -436,7 +497,10 @@ The holder is a Credo wallet with the Kanon module (`packages/credo-5` and `pack
    - `nonce = BigInt(proofRequest.nonce)`. One `tagSalt` (31 random bytes) is shared by every entry. `presentationTag = Poseidon(4, lsLo, lsHi, nonce, tagSalt)`.
    - It proves through an injectable `KanonProver`. Node uses snarkjs. React Native uses a native rapidsnark plus witness calculator adapter, because Hermes has no WebAssembly. Artifacts are downloaded on demand (at most 64 MiB each) and checked by sha256 against the sdk's pinned circuit for the on-chain `VKEY_HASH` (section 4). Every proof is verified locally with the pinned vkey before it is sent. `SnarkjsKanonProver` does it itself. Credo wraps any other configured prover with the same public signal check and a `proofVerifier` the integrator must pass, since snarkjs needs WebAssembly, which Hermes lacks.
    - Each credential is proved with the prover for its own tree's circuit, so one presentation can mix trees on different circuits or VDRs. Every entry shares the one `tagSalt` and `presentationTag`.
-   - It writes `kanon_nonrev = base64url(JSON {v: 1, tagSalt, presentationTag, entries: [{credDefId, referents: [...sorted, deduplicated], root, proof: [8 decimal strings]}]})`, then calls the inner `createProof`.
+   - `asOf` is `NOW`, or the moment the request names (section 7). One `asOf` covers every revocable credential in the presentation. For a past moment the wallet refuses when the moment is not before the time of the block it synced at, when the credential was issued after it, or when it was revoked at or before it. A revoked credential answers for an earlier moment from the current tree, so no archive node is needed.
+   - It writes `kanon_nonrev = base64url(JSON {v: 2, tagSalt, presentationTag, entries: [{credDefId, referents: [...sorted, deduplicated], root, proof: [8 decimal strings]}]})`, then calls the inner `createProof`. The value carries no date, because the verifier uses its own.
+   - A holder may share a revoked credential on a request for now after a clear warning that the check will fail. The entry of that credential is then `{credDefId, referents, revoked: true}` with no `root` and no `proof`. The verifier gets the AnonCreds attributes and a failed check with the reason `kanon_revoked`. The wallet never does this on its own, and never on a request for a past moment.
+   - A request for a past moment is never answered automatically. The wallet shows who asks, the exact time with its time zone, and a warning when the same verifier asked before.
    - It refuses to reveal the `kanon_nonrev` value for any other referent name.
 7. If the request has no `kanon_nonrev` referent, the wallet presents CL only. A Kanon verifier rejects it, a stock verifier accepts it (section 8).
 
@@ -446,19 +510,31 @@ Credo: extend `KanonWrappedAnonCredsVerifierService` (`packages/credo-*/src/anon
 
 Proof requests: helpers add `requested_attributes.kanon_nonrev = {name: "kanon_nonrev"}` with no restrictions. Credo: `KanonApi.prepareProofRequest` and the format service `createRequest`. ACA-Py: `POST /did-kanon/v2/proof-request/prepare` and a Python helper CrMS calls.
 
+Asking about a past moment:
+
+- `{name: "kanon_nonrev"}` means now. `{name: "kanon_nonrev_at:<unix seconds>"}` means that moment, under the same referent key `kanon_nonrev`. The number matches `[1-9][0-9]{0,11}`. Exactly one such attribute, with no restrictions and no other keys. Any other shape is refused by both sides.
+- One moment per request, no ranges, and it covers every revocable credential in the presentation. The proof covers one second, not a day, so the request, the wallet and the result show the exact time with its time zone.
+- Zero, the present and the future are refused when the request is made. The verifier never turns a request for now into a past moment or back.
+- The AnonCreds `non_revoked` field is not used. A Kanon request whose `non_revoked.to` lies in the past is refused, because ACA-Py drops that field for did:kanon and the answer would silently be about now.
+- The moment comes from the verifier's own saved request, never from the presentation and never from the holder's proposal.
+- A past-moment request should restrict by `cred_def_id` and reveal a value only one holder has, like a licence number. The SNARK and the AnonCreds proof are not tied together by the maths (section 8), so a holder with an older revoked credential of the same type could pair its CL proof with the SNARK of a newer one.
+- Everything else about the issuer (VER-001) is checked as of today.
+- The result reads "no revocation recorded as of <time>", never "valid". A past-moment request where no revocable credential was checked fails with `kanon_rev_missing`.
+
 Order:
 
 1. The inner AnonCreds verify passes.
 2. VER-001 (`CLIENT-SPEC.md` "Verifier check"): one latest block per presentation, refused when older than `MAX_HEAD_LAG_SECONDS`, then authorization, VDR active and the `schema_id` binding at that block. VER-002 reuses that block and endpoint.
 3. VER-002, for every `identifiers[i]` whose cred def is `did:kanon` with `revRegId != 0`, read fresh through `revocationOf`. This runs whatever the request declared, which removes the v1 opt-in (`KanonWrappedAnonCredsVerifierService.ts:96-101,151-175@credo origin/main`).
-   - a. The request must contain the `kanon_nonrev` referent and the proof must carry its value. Otherwise `kanon_rev_missing`.
-   - b. Parse the wire. The entry for sub-proof i is the one whose `referents`, as a set of unique keys, equals the set of referents with `sub_proof_index == i` in `requested_proof`. No match, or more than one, gives `kanon_rev_missing`.
+   - a. The request must contain the `kanon_nonrev` referent and the proof must carry its value. Otherwise `kanon_rev_missing`. A referent in any other shape than the two above gives `kanon_rev_request`.
+   - b. Parse the wire. Anything but `v: 2` gives `kanon_rev_missing`. The entry for sub-proof i is the one whose `referents`, as a set of unique keys, equals the set of referents with `sub_proof_index == i` in `requested_proof`. No match, or more than one, gives `kanon_rev_missing`. An entry with `revoked: true` skips the next steps and gives `kanon_revoked` on a request for now, and `kanon_rev_missing` on a request for a past moment.
    - c. Compute `revealDigest` yourself from `requested_proof.revealed_attrs` and `revealed_attr_groups` `encoded` values for sub-proof i, and from the proof request predicates mapped to slots. Never use a holder-supplied digest. More than 2 predicates, an unknown attribute name or a threshold out of range gives `kanon_rev_unbindable`.
    - d. All entries must share the top-level `tagSalt` and `presentationTag`. Otherwise `kanon_rev_binding`.
    - e. Use the VER-001 block. If `now - block.timestamp > MAX_HEAD_LAG_SECONDS` (30), reject with `kanon_rev_rpc`.
-   - f. `eth_call verifyNonRevocation(issuerOrgId, credDefId, {proof, root, nonce: BigInt(request.nonce), revealDigest, presentationTag, tagSalt})` at that block number, with at least 1,000,000 gas (the call reverts `InsufficientVerifyGas` below `MIN_VERIFY_GAS` before the Groth16 check). A revert or RPC error gives `kanon_rev_rpc`. `ROOT_NOT_ACCEPTED` gives `kanon_rev_stale`. Any other non-OK result gives `kanon_rev_invalid`.
-   - g. On `ROOT_NOT_ACCEPTED` only, wait up to `STALE_RETRY_MS` (6 s, a block plus margin) for a newer head, apply step e to it, and run step f again for every entry at that one newer block. The holder may have synced on a node a few blocks ahead of the verifier's, after an insert the verifier's node has not seen. Still `ROOT_NOT_ACCEPTED`, or no newer head in time, gives `kanon_rev_stale`. Never retry at an older block. The contract still decides at a real, fresh, newer block, so the retry cannot widen the revoke window.
+   - f. For now, `eth_call verifyNonRevocation(issuerOrgId, credDefId, {proof, root, nonce: BigInt(request.nonce), revealDigest, presentationTag, tagSalt})` at that block number. For a past moment, `verifyNonRevocationAt(issuerOrgId, credDefId, asOf, {...})` with `asOf` from the saved request. Both with at least 1,000,000 gas (the call reverts `InsufficientVerifyGas` below `MIN_VERIFY_GAS` before the Groth16 check). A revert or RPC error gives `kanon_rev_rpc`. `ROOT_NOT_ACCEPTED` gives `kanon_rev_stale`. `INVALID_AS_OF` gives `kanon_rev_as_of`. Any other non-OK result gives `kanon_rev_invalid`.
+   - g. On `ROOT_NOT_ACCEPTED` or `INVALID_AS_OF` only, wait up to `STALE_RETRY_MS` (6 s, a block plus margin) for a newer head, apply step e to it, and run step f again for every entry at that one newer block. The holder may have synced on a node a few blocks ahead of the verifier's, after an insert the verifier's node has not seen. Still the same result, or no newer head in time, gives `kanon_rev_stale` or `kanon_rev_as_of`. Never retry at an older block. The contract still decides at a real, fresh, newer block, so the retry cannot widen the revoke window.
 4. Failure handling reuses the VER-001 mode (`authorizationCheck` in Credo, the ver001 mode in ACA-Py). The default is reject. `warn` is for tests only. There is no separate switch for VER-002. ACA-Py adds `kanon_ver002::<reason>::<cred_def_id>` notes like VER-001.
+5. `kanon_revoked` always means `verified = false`, in `warn` mode too. It is the reason to show only when the AnonCreds proof, VER-001 and every other entry passed. Any other failure comes first, because then the attributes are not proven either.
 
 Freshness policy:
 
@@ -468,7 +544,8 @@ Freshness policy:
 - More revokes inside the grace window (a bulk revoke sent as several `MAX_REVOKE` chunks, several revokes in one block, or one revoke per block from a member key) don't cut an older root's grace. Each root keeps its full `graceSeconds` from the first revoke after it. Nothing retries a `kanon_rev_stale` on its own, so a holder whose proof is older than that needs a new proof request.
 - Each revoke stores its grace end (`epochGraceEndsAt`), so raising `graceSeconds` (CONFIG through the Kanon timelock, at most 600) only applies to later revokes and never brings back a root that was already rejected. Lowering it applies at once, also to windows that are still open.
 - If nothing is revoked, a root stays valid, which is true.
-- A revoked index is 0 forever and indices are never reused, so no root that had the leaf live can be accepted again. A root value can recur (revoking the last slot gives the root from before that insert), and the contract re-tags it with the current epoch, which is correct because it is the true current state.
+- A revoked entry keeps its date forever and indices are never reused, so no root that had the leaf live can be accepted again. A root value never recurs, because a revoke writes a dated entry and not an empty slot.
+- A check for a past moment uses the current tree, which has every date. An older root is accepted only within the grace and only for moments before the revoke that ended its epoch. During the grace a check for now can still pass for a credential that was just revoked, and a later check for that same second then says it was revoked. Both are right by their own rule.
 - The nonce lives in the proof, so an old proof never fits a new request. The head-lag check stops a stale or partitioned RPC from serving state from before a revoke.
 
 ## 8. Holder binding and residual risks
@@ -506,7 +583,9 @@ What cannot be closed without forking `anoncreds-rs` (tell Dave plainly):
 - The RPC operator sees the verifier's `eth_call` in full: the cred def, the time, the root, the nonce, the tag and a complete SNARK, and `revealDigest`, which has no salt. The attribute encoding and the schema `attrNames` are public, so an operator can test guesses of the revealed values and predicate thresholds against `revealDigest` (a dictionary search, or matching against a holder roster the operator already has, such as the issuer's). It can also pair a logged SNARK with a CL proof for the same nonce and revealed facts, which matters only for a verifier that reuses a nonce. Until VER-002 verifies the Groth16 proof locally and asks the chain only `isRootAcceptable`, verifiers that care must use their own RPC node (or one they trust) and a fresh nonce for every request.
 - The RPC operator also sees the wallet's reads. A chunk read hides the holder only among the filled leaves of that chunk: at most 256, and `nextIndex - 256 * chunkIndex` for the last chunk, which is where every new credential sits (a registry with 6 leaves gives k = 6). Activation checks its leaf through the chunk too. The activation log scan is filtered by cred def only, but its start block shows roughly when the wallet got the credential. The wallet syncs right before every proof (section 6 step 4), so an operator that serves both the wallet and the verifier can link the wallet's chunk read to the verifier's `verifyNonRevocation` call a second later at the same block and root, and with the issuer's records name the holder. Reusing the last timer sync at proof time would narrow this, but any revoke in the registry since that sync would then fail the proof as stale (`pending Dave`, as would reading a decoy chunk next to the real one). The mitigation today is wallets and verifiers using their own RPC node or one not run by the issuer platform.
 - The root names the block the holder synced at, so the holder's RPC operator can link a presented root to its read logs. Every root of the current epoch stays acceptable, so a hostile holder RPC can also hand each wallet session a different in-epoch block and tag it that way. The holder RPC is trusted for privacy (it already sees IP, cred def, chunk index and sync time). The head-lag check in section 6 step 4 does not change this. The mitigation is the wallet's own or a trusted RPC node.
-- Public chain data shows per cred def issuance and revocation counts and times, and revoked indices (not who). That is the same as v1 and AnonCreds status lists (`pending Dave`).
+- Public chain data shows, per entry and without a name, the index, the issue time and the revoke time, so also the counts per cred def (accepted, Dave, 16 Dec 2026). The insert and revoke events of every earlier version showed the same times. Keeping them in state only makes them easier to read. Indy in its default mode (`ISSUANCE_BY_DEFAULT`) also publishes each revocation by index with its time, but it does not publish issue times one by one. Kanon does, so this is more than an Indy status list shows.
+- A proof for a past moment does not show the entry, its dates or whether it is revoked now. It does show that its dates include that moment. A verifier that gets answers from the same person for many moments can narrow them down to one entry, in about 8 to 13 questions in a simulation and fewer for a small issuer. So a wallet shows who asks and for which moment, never shares a past-date proof automatically, and warns when the same verifier asks again.
+- A revoked credential that the holder shares anyway (section 6) tells the verifier that it is revoked, together with the revealed attributes. The wallet says so before it shares.
 - The leaf hides attribute values because the random `blind` sits inside the commitment.
 
 ## 10. What gets removed from the current v2
@@ -534,9 +613,9 @@ Order: step 0 first. Then 1 and 2 in parallel (2 uses a mock verifier until 1 la
    - normalized and sorted slots, `felt` for i32, negative i32 and hashed values
    - the predicate mapping for all four operators
    - `holderCommit`, `leaf` and the entropy string
-   - roots and chunks after a script of 5 inserts, 2 revokes and 1 insert, including the recurring-root case
+   - roots and chunks with dates after a script of 5 inserts, 2 revokes and 1 insert at fixed block times, entry hashes, a proof request and presentation for a past moment
    - `revealDigest`, `presentationTag` with salt, and the wire encoding
-   - one dev proof fixture with its public signals
+   - two dev proof fixtures with their public signals, one for now and one for a past moment
 
    Rewrite `ASSUMPTIONS.md:45-46` and the CLIENT-SPEC sections. Test: `npm test` in sdk.
 
@@ -545,9 +624,9 @@ Order: step 0 first. Then 1 and 2 in parallel (2 uses a mock verifier until 1 la
    - **binding attack:** A's link secret with B's leaf and path fails witness generation, and B's attributes plus A's secret fail
    - wrong `revealDigest`, mask bit outside 16, predicate on a hashed attribute and false predicate all fail
    - wrong tag, swapped salt and swapped nonce fail
-   - revoked leaf against the new root fails
+   - a revoked entry opens for `issuedAt <= asOf < revokedAt` only, never for `NOW`, and no other pair of dates opens the same entry
    - public signal order is pinned
-   - CI asserts 9,694 constraints and the r1cs hash
+   - CI asserts 10,272 constraints and the r1cs hash
    - run circomspect if it is available from the official Trail of Bits release
 
 2. Contracts (contracts repo, about 3 h).
@@ -559,10 +638,11 @@ Order: step 0 first. Then 1 and 2 in parallel (2 uses a mock verifier until 1 la
    - Hasher parity with the vectors. The on-chain root equals the JS tree after a random sequence of inserts and revokes (property test).
    - **Junk root:** there is no function that takes a root, and `isRootAcceptable` is false for random values, for a root never produced, and for an out-of-field root.
    - **Stale root:** a root from before an insert stays accepted. A root from before a revoke is accepted until `graceSeconds` and rejected one second after (`evm_increaseTime`). A second revoke 5 s later, or in the same block, does not cut the older root's grace. `graceSeconds = 0` rejects at the next block. A pre-revoke root is still rejected 30 days later with no updates (the v1 regression).
-   - **Revoke path:** revoke takes only indices. Revoking index i makes `leafAt(i) == 0` and the root equals the JS tree. Revoking twice is a no-op with no epoch bump. Revoke works while the org is SUSPENDED, ARCHIVED or REVOKED, the cred def is SUSPENDED or ARCHIVED, and the contract is paused. It also works for GOVERNANCE. A non-member is rejected. An out-of-range index reverts.
+   - **Revoke path:** revoke takes only indices. Revoking index i records the block time in `entryAt(i)` and the root equals the JS tree. Revoking twice is a no-op that keeps the first date, with no epoch bump. Revoke works while the org is SUSPENDED, ARCHIVED or REVOKED, the cred def is SUSPENDED or ARCHIVED, and the contract is paused. It also works for GOVERNANCE. A non-member is rejected. An out-of-range index reverts.
    - Inserts: blocked when paused, when the org is not APPROVED or lacks `canIssue`, when the cred def is not APPROVED, and when `revRegId == 0`. `DuplicateLeaf` fires on a retry and on re-inserting a revoked leaf. Leaf range checks, capacity and `BatchTooLarge` are covered.
    - Cred def: `revRegId` immutability, uniqueness, `credDefOfRevReg`, more than 16 attributes rejected, the event field.
-   - `verifyNonRevocation` with the step 1 fixture returns OK, and each of the 6 public inputs and the proof words tampered gives `PROOF_INVALID`. Also covered: `NOT_REVOCABLE`, `NO_REGISTRY`, `INPUT_OUT_OF_FIELD` and the wrong cred def. Circuit pinning: after `setActiveCircuit(2)`, an old tree still uses verifier 1. `setVerifier` is write-once.
+   - `verifyNonRevocation` with the step 1 fixture returns OK, and each of the 7 public inputs and the proof words tampered gives `PROOF_INVALID`. Also covered: `NOT_REVOCABLE`, `NO_REGISTRY`, `INPUT_OUT_OF_FIELD` and the wrong cred def. Circuit pinning: after `setActiveCircuit(3)`, an old tree still uses verifier 2. `setVerifier` is write-once.
+   - **Past moments:** `INVALID_AS_OF` edges, the tighter root rule, random histories (several writes per block) against a plain list of dates, and real proofs in `test/v2/KanonRevocationDates.test.ts`, which runs where the dev zkey was built.
    - Gas: `MAX_INSERT` inserts and `MAX_REVOKE` revokes each under 80M.
    - Run `npm run test:v2`, `lint:v2`, `validate:upgrades:v2`, `coverage:v2` and Slither.
 
@@ -588,7 +668,7 @@ Order: step 0 first. Then 1 and 2 in parallel (2 uses a mock verifier until 1 la
    - `registry.py` refuses `support_revocation=true` and passes `revRegId` when `kanon_revocable`. Delete the status list code.
    - Write first: a test that `cred_request.entropy` is present in the `request-received` event payload with auto-remove on.
    - pytest with a mocked chain for the listener, batcher and VER-002 reason codes. Integration against a hardhat node running `deploy-local.ts`:
-     - **revoke path:** revoke by `cred_ex_id`, then `leafAt == 0`
+     - **revoke path:** revoke by `cred_ex_id`, then `entryAt(index).revokedAt` is the revoke block's time
      - revoke while the org is SUSPENDED and the contracts paused
      - a retry after a lost receipt
      - **opt-in check:** VER-002 rejects a presentation without the referent
@@ -616,7 +696,7 @@ Each item has a default in the code. Changing it means editing one constant or c
 4. Stock AnonCreds wallets cannot present revocable Kanon credentials to our verifiers, and stock verifiers do no revocation check. A Credo verifier with `KanonAnonCredsProofFormatService` adds `kanon_nonrev` to every AnonCreds request it sends, so stock wallets also fail auto-selection when no `did:kanon` credential is requested. Adding it only when a restriction names a `did:kanon` id is a small change. For plain wallets the proposal is non-revocable cred defs with a `valid_until` attribute and an expiry predicate (24 h or less, the EUDI ARF model). Default: not built, documented only.
 5. Remaining risk: a non-revoked holder who hands over their wallet secret, or a modified wallet, can help a revoked holder. Same bar as AnonCreds. Closing it needs a fork of `anoncreds-rs` later.
 6. Revocable credentials are limited to 16 attributes (`MAX_REVOCABLE_ATTRS`) and 2 predicates per credential per proof. A bigger limit means a new circuit and ceremony.
-7. Issuance and revocation counts and times per cred def are public on chain (not who).
+7. Decided by Dave, 16 Dec 2026: the issue time and revoke time of every entry are public on chain (not who, section 9), and the recorded block time is the date that counts for a past moment. There are no issuer-set dates, so whoever revokes does it as soon as possible.
 8. Rev reg id: its own uuid (`<issuerDid>/anoncreds/v0/REV_REG_DEF/<uuid>`). The alternative is reusing the cred def uuid.
 9. Production trusted setup contributors besides DigiCred and Ajna, and a public drand beacon.
 10. Which mobile wallet ships the Kanon module, and whether it is React Native. That decides the native prover work and confirms the assumption every design depends on.

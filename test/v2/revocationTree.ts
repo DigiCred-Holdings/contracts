@@ -12,6 +12,9 @@ export const P = BigInt(vectors.constants.p);
 export const Q = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
 export const DEPTH = vectors.constants.depth;
 export const NODE_TAG = BigInt(vectors.constants.tags.NODE_TAG);
+export const ENTRY_TAG = BigInt(vectors.constants.tags.ENTRY_TAG);
+export const LIVE = BigInt(vectors.constants.live);
+export const NOW = BigInt(vectors.constants.now);
 export const CHUNK_BITS = vectors.constants.chunkBits;
 
 export type Hash3 = (a: bigint, b: bigint, c: bigint) => bigint;
@@ -26,9 +29,20 @@ export async function poseidon3(): Promise<Hash3> {
   return cached;
 }
 
-/// Sparse depth 24 tree with the KNR-2 node rule Poseidon(NODE_TAG, left, right), built off chain.
+export interface Entry {
+  leaf: bigint;
+  issuedAt: bigint;
+  revokedAt: bigint;
+}
+
+export function timesOf(entry: Entry): bigint {
+  return entry.issuedAt | (entry.revokedAt << 64n);
+}
+
+/// Sparse depth 24 tree with the KNR-2 node rule Poseidon(NODE_TAG, left, right), built off chain. Level 0 holds the entry hashes.
 export class PoseidonTree {
   readonly zeros: bigint[];
+  readonly entries = new Map<number, Entry>();
   private readonly levels: Map<number, bigint>[];
 
   constructor(private readonly hash: Hash3) {
@@ -42,7 +56,30 @@ export class PoseidonTree {
   }
 
   leaf(index: number): bigint {
-    return this.node(0, index);
+    return this.entries.get(index)?.leaf ?? 0n;
+  }
+
+  times(index: number): bigint {
+    const entry = this.entries.get(index);
+    return entry ? timesOf(entry) : 0n;
+  }
+
+  isLive(index: number): boolean {
+    return this.entries.get(index)?.revokedAt === LIVE;
+  }
+
+  insert(index: number, leaf: bigint, at: number): void {
+    this.setEntry(index, { leaf, issuedAt: BigInt(at), revokedAt: LIVE });
+  }
+
+  revoke(index: number, at: number): void {
+    const entry = this.entries.get(index);
+    if (entry?.revokedAt === LIVE) this.setEntry(index, { ...entry, revokedAt: BigInt(at) });
+  }
+
+  private setEntry(index: number, entry: Entry): void {
+    this.entries.set(index, entry);
+    this.set(index, this.hash(ENTRY_TAG, entry.leaf, timesOf(entry)));
   }
 
   root(): bigint {
@@ -78,9 +115,15 @@ export class PoseidonTree {
   }
 }
 
-/// What a wallet does with chunk(): hash the 256 leaves up to the chunk root, then fold in the upper siblings.
-export function rootFromChunk(hash: Hash3, chunkIndex: number, leaves: bigint[], upperSiblings: bigint[]): bigint {
-  let layer = leaves;
+/// What a wallet does with chunk(): hash the 256 entries, then up to the chunk root, then fold in the upper siblings.
+export function rootFromChunk(
+  hash: Hash3,
+  chunkIndex: number,
+  leaves: bigint[],
+  times: bigint[],
+  upperSiblings: bigint[],
+): bigint {
+  let layer = leaves.map((leaf, i) => (leaf === 0n ? 0n : hash(ENTRY_TAG, leaf, times[i])));
   for (let level = 0; level < CHUNK_BITS; level++) {
     const next: bigint[] = [];
     for (let i = 0; i < layer.length; i += 2) next.push(hash(NODE_TAG, layer[i], layer[i + 1]));

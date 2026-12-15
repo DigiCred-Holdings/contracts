@@ -12,7 +12,7 @@
   ],
   "pauserThreshold": "<pending: signatures the pauser Safe needs>",
   "devVerifier": true,
-  "verifierVkeyHash": "0x5ffefe758dfc7e4cb68a6a11cd8c6b8cedb3a40afb9548f89af638fa68522dfa",
+  "verifierVkeyHash": "0xa84663dd6f791fdc076c1266bc529f7d22bef416e1db79d925c354d2f5f427f9",
   "kanon": {
     "members": [
       "<pending: Kanon member 1 on dev>",

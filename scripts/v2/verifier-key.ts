@@ -8,7 +8,7 @@ import { keccak256 } from "ethers";
 
 export const VERIFIER_FQN = "contracts/v2/verifiers/KanonNrVerifierV2.sol:KanonNrVerifierV2";
 /** The dev setup circom/v2/build.sh runs on one machine. Whoever ran it can forge proofs, so never on a production chain. */
-export const DEV_VKEY_HASH = "0x5ffefe758dfc7e4cb68a6a11cd8c6b8cedb3a40afb9548f89af638fa68522dfa";
+export const DEV_VKEY_HASH = "0xa84663dd6f791fdc076c1266bc529f7d22bef416e1db79d925c354d2f5f427f9";
 
 const CIRCUIT_DIR = join(__dirname, "..", "..", "circom", "v2");
 

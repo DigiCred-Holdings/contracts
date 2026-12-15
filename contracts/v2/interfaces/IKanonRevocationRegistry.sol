@@ -18,6 +18,14 @@ interface IKanonRevocationRegistry {
         uint256 root;
     }
 
+    /// Times are unix seconds of the insert and revoke blocks. revokedAt is LIVE until the leaf is revoked.
+    /// Level 0 of the tree holds Poseidon(ENTRY_TAG, leaf, issuedAt + revokedAt * 2^64).
+    struct Entry {
+        uint256 leaf;
+        uint64 issuedAt;
+        uint64 revokedAt;
+    }
+
     /// proof is [a0, a1, b00, b01, b10, b11, c0, c1] in Solidity calldata order, as snarkjs
     /// exportSolidityCallData prints it (b coordinates already swapped).
     struct NonRevocationProof {
@@ -36,7 +44,8 @@ interface IKanonRevocationRegistry {
         INPUT_OUT_OF_FIELD,
         ROOT_NOT_ACCEPTED,
         NO_VERIFIER,
-        PROOF_INVALID
+        PROOF_INVALID,
+        INVALID_AS_OF
     }
 
     error NotOrgMember(bytes16 orgId, address caller);
@@ -78,10 +87,12 @@ interface IKanonRevocationRegistry {
         returns (uint32 firstIndex);
 
     /// NOT pause gated. Caller is a member of issuerOrgId (any org, DID or cred def status) or holds
-    /// GOVERNANCE_ROLE. 1..MAX_REVOKE indices, each < nextIndex. Already revoked indices are skipped.
+    /// GOVERNANCE_ROLE. 1..MAX_REVOKE indices, each < nextIndex. Already revoked indices are skipped and keep their
+    /// first date. The date is always the block time, the caller can't pick it.
     /// If at least one leaf changed: revEpoch++, revEpochStartedAt = block.timestamp. Returns the number changed.
     function revoke(bytes16 issuerOrgId, bytes16 credDefId, uint32[] calldata indices) external returns (uint32 changed);
 
+    /// Not revoked now: the proof must hold for NOW, which only a LIVE entry does.
     /// credDefFelt is computed here, never taken from the caller. Cred def, org and DID status are VER-001's job.
     /// Reverts InsufficientVerifyGas when the call has too little gas for the Groth16 check, so an under-funded
     /// eth_call is an RPC failure and never PROOF_INVALID.
@@ -90,23 +101,35 @@ interface IKanonRevocationRegistry {
         view
         returns (VerifyResult);
 
+    /// No revocation recorded as of `asOf` (issuedAt <= asOf < revokedAt). INVALID_AS_OF unless
+    /// 0 < asOf < block.timestamp, so a block that can still revoke for that second never gets an answer. A root of an
+    /// older epoch is accepted within the grace and only when asOf is before the revoke that ended its epoch.
+    function verifyNonRevocationAt(bytes16 issuerOrgId, bytes16 credDefId, uint64 asOf, NonRevocationProof calldata p)
+        external
+        view
+        returns (VerifyResult);
+
+    /// The root rule of verifyNonRevocation.
     function isRootAcceptable(bytes16 issuerOrgId, bytes16 credDefId, uint256 root) external view returns (bool);
     function registryOf(bytes16 issuerOrgId, bytes16 credDefId) external view returns (Registry memory);
-    function leafAt(bytes16 issuerOrgId, bytes16 credDefId, uint32 index) external view returns (uint256);
+    /// For issuers. It shows the RPC which index the caller cares about, so holders read dates from chunk().
+    function entryAt(bytes16 issuerOrgId, bytes16 credDefId, uint32 index) external view returns (Entry memory);
     /// Where `leaf` was inserted, also after it was revoked. Lets an issuer recover an index after a lost receipt
     /// while inserts are refused (paused, SUSPENDED).
     function leafIndexOf(bytes16 issuerOrgId, bytes16 credDefId, uint256 leaf) external view returns (bool found, uint32 index);
 
-    /// Level 0 is the leaves, level DEPTH is the root. Unset nodes read as the zero subtree hash of their level.
+    /// Level 0 is the entry hashes, level DEPTH is the root. Unset nodes read as the zero subtree hash of their level.
     function nodeAt(bytes16 issuerOrgId, bytes16 credDefId, uint8 level, uint32 index) external view returns (uint256);
 
-    /// Leaves [chunkIndex * 256, chunkIndex * 256 + 255] and the 16 siblings above the chunk (levels 8..23),
+    /// Entries [chunkIndex * 256, chunkIndex * 256 + 255] as `leaves` and `times` (issuedAt + revokedAt * 2^64), both 0
+    /// where nothing was inserted, and the 16 siblings above the chunk (levels 8..23),
     /// read in one call so they are consistent with `root`.
     function chunk(bytes16 issuerOrgId, bytes16 credDefId, uint32 chunkIndex)
         external
         view
         returns (
             uint256[256] memory leaves,
+            uint256[256] memory times,
             uint256[16] memory upperSiblings,
             uint256 root,
             uint64 revEpoch,

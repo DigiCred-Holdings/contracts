@@ -22,12 +22,15 @@ import {
 } from "../../../circom/v2/tools";
 
 // REVOCATION.md section 4 and section 11 step 1.
-const SPEC_CIRCUIT_SHA256 = "788e604b4b230dcbd34004c9e3548ffd808990d5642362c8eb40e1cb7748aca5";
-const R1CS_SHA256 = "4fa36c83fd3c2883e572e10ead1c45eee36f8e2d01a63e6de79919c7b9dd9ce6";
-const CONSTRAINTS = 9694;
-const WIRES = 9731;
+const SPEC_CIRCUIT_SHA256 = "d5ee08ff262e3376efdd54b48903f364017f703b0fcee0cf0cc4641fe7076136";
+const R1CS_SHA256 = "78f61e049dd3daef6d5cd38d73fa87998b30cbb6d8576f72b087ea480a0dd5d8";
+const CONSTRAINTS = 10272;
+const WIRES = 10307;
 const DEPTH = 24;
 const I32 = 2n ** 31n;
+const LIVE = 2n ** 64n - 1n;
+const NOW = 2n ** 64n - 2n;
+const F = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 const SDK_VECTORS = join(ROOT, "../sdk/test/vectors/revocation-v2.json");
 const VECTORS_FILE = existsSync(SDK_VECTORS) ? SDK_VECTORS : join(ROOT, "test/v2/vectors/revocation-v2.json");
 
@@ -41,10 +44,12 @@ const LINE = {
   isLe: at("Predicate", 65),
   predicate: at("Predicate", 81),
   range: at("Num2Bits", 38),
-  root: at("KanonNonRevocationV2", 132),
-  maskBool: at("KanonNonRevocationV2", 137),
-  revealDigest: at("KanonNonRevocationV2", 162),
-  tag: at("KanonNonRevocationV2", 170),
+  issued: at("KanonNonRevocationV2", 142),
+  live: at("KanonNonRevocationV2", 146),
+  root: at("KanonNonRevocationV2", 157),
+  maskBool: at("KanonNonRevocationV2", 162),
+  revealDigest: at("KanonNonRevocationV2", 187),
+  tag: at("KanonNonRevocationV2", 195),
 };
 
 type Input = snarkjs.CircuitInput;
@@ -59,8 +64,16 @@ let proverVkey: snarkjs.VerificationKey;
 let wasm: string;
 let zkey: string;
 
-function rootAndPath(leaves: bigint[], index: number): { root: bigint; path: bigint[] } {
-  let level = leaves.slice();
+interface Entry {
+  leaf: bigint;
+  issuedAt: bigint;
+  revokedAt: bigint;
+}
+
+const hashEntry = (e: Entry): bigint => H([6, e.leaf, e.issuedAt + e.revokedAt * 2n ** 64n]);
+
+function rootAndPath(nodes: bigint[], index: number): { root: bigint; path: bigint[] } {
+  let level = nodes.slice();
   let i = index;
   const path: bigint[] = [];
   for (let l = 0; l < DEPTH; l++) {
@@ -75,13 +88,14 @@ function rootAndPath(leaves: bigint[], index: number): { root: bigint; path: big
   return { root: level[0], path };
 }
 
-function leavesAfterStep(step: number): bigint[] {
-  const leaves: bigint[] = [];
+function entriesAfterStep(step: number): Entry[] {
+  const entries: Entry[] = [];
   for (const s of vectors.tree.steps.slice(0, step)) {
-    if (s.op === "insert") leaves.push(...(s.leaves ?? []).map(BigInt));
-    else for (const i of s.indices ?? []) leaves[i] = 0n;
+    const time = BigInt(s.time);
+    if (s.op === "insert") for (const leaf of s.leaves ?? []) entries.push({ leaf: BigInt(leaf), issuedAt: time, revokedAt: LIVE });
+    else for (const i of s.indices ?? []) if (entries[i].revokedAt === LIVE) entries[i].revokedAt = time;
   }
-  return leaves;
+  return entries;
 }
 
 function digest(attrs: bigint[], mask: number[], triples: Triple[], maskNumOverride?: bigint): bigint {
@@ -92,7 +106,8 @@ function digest(attrs: bigint[], mask: number[], triples: Triple[], maskNumOverr
 
 interface Statement {
   holder: number;
-  leaves: bigint[];
+  entries: Entry[];
+  asOf?: bigint;
   mask: number[];
   triples: Triple[];
   nonce: bigint;
@@ -102,7 +117,8 @@ interface Statement {
 function statementInput(st: Statement): Input {
   const h = vectors.holders[st.holder];
   const attrs = h.attrs.map(BigInt);
-  const { root, path } = rootAndPath(st.leaves, h.index);
+  const { root, path } = rootAndPath(st.entries.map(hashEntry), h.index);
+  const entry = st.entries[h.index];
   return {
     root,
     credDefFelt: vectors.credDefFelt.credDefFelt,
@@ -110,6 +126,9 @@ function statementInput(st: Statement): Input {
     revealDigest: digest(attrs, st.mask, st.triples),
     presentationTag: H([4, h.lsLo, h.lsHi, st.nonce, st.tagSalt]),
     tagSalt: st.tagSalt,
+    asOf: st.asOf ?? NOW,
+    issuedAt: entry.issuedAt,
+    revokedAt: entry.revokedAt,
     lsLo: h.lsLo,
     lsHi: h.lsHi,
     blind: h.blind,
@@ -149,7 +168,7 @@ async function expectWitnessFailure(input: Input, where: RegExp): Promise<void> 
   expect(message).to.match(where);
 }
 
-const nameOf = (i: number): string => ["root", "credDefFelt", "nonce", "revealDigest", "presentationTag", "tagSalt"][i];
+const nameOf = (i: number): string => ["root", "credDefFelt", "nonce", "revealDigest", "presentationTag", "tagSalt", "asOf"][i];
 
 describe("KNR-2 circuit kanon_nonrev_v2 (dev setup)", function (): void {
   this.timeout(600_000);
@@ -179,15 +198,15 @@ describe("KNR-2 circuit kanon_nonrev_v2 (dev setup)", function (): void {
       expect(manifest.circomSha256).to.equal(SPEC_CIRCUIT_SHA256);
     });
 
-    it("compiles to the pinned r1cs with 9,694 constraints", async (): Promise<void> => {
+    it("compiles to the pinned r1cs with 10,272 constraints", async (): Promise<void> => {
       const r1cs = join(BUILD, manifest.files.r1cs);
       expect(sha256File(r1cs)).to.equal(R1CS_SHA256);
       expect(manifest.r1csSha256).to.equal(R1CS_SHA256);
       const info = await snarkjs.r1cs.info(r1cs);
       expect(info.nConstraints).to.equal(CONSTRAINTS);
       expect(info.nVars).to.equal(WIRES);
-      expect(info.nPubInputs).to.equal(6);
-      expect(info.nPrvInputs).to.equal(66);
+      expect(info.nPubInputs).to.equal(7);
+      expect(info.nPrvInputs).to.equal(68);
       expect(info.nOutputs).to.equal(0);
     });
 
@@ -205,9 +224,9 @@ describe("KNR-2 circuit kanon_nonrev_v2 (dev setup)", function (): void {
       expect(sol).to.include("contract KanonNrVerifierV2 is IKanonNrVerifier {");
       expect(sol).to.include(`bytes32 public constant override VKEY_HASH = ${manifest.vkeyHash};`);
       expect(sol).to.include("bool public constant override IS_DEV = true;");
-      expect(sol).to.include("uint[6] calldata _pubSignals");
+      expect(sol).to.include("uint[7] calldata _pubSignals");
       const ic = vkey.IC as string[][];
-      expect(ic).to.have.length(7);
+      expect(ic).to.have.length(8);
       for (const [x, y] of ic) expect(sol).to.include(x).and.to.include(y);
       const delta = vkey.vk_delta_2 as string[][];
       for (const v of delta.flat()) expect(sol).to.include(v);
@@ -224,35 +243,38 @@ describe("KNR-2 circuit kanon_nonrev_v2 (dev setup)", function (): void {
         pr.revealDigest,
         pr.presentationTag,
         pr.tagSalt,
+        NOW.toString(),
       ]);
       expect(honest.publicSignals).to.deep.equal(pr.publicSignals);
       expect(await snarkjs.groth16.verify(proverVkey, honest.publicSignals, honest.proof)).to.equal(true);
     });
 
-    it("the sdk devProof fixture verifies against the tracked vkey", async (): Promise<void> => {
-      const fixture = vectors.devProof;
-      if (!fixture) throw new Error("sdk vectors have no devProof, run: bash circom/v2/build.sh");
-      expect(fixture.vkeyHash).to.equal(manifest.vkeyHash);
-      expect(fixture.zkeySha256).to.equal(manifest.zkeySha256);
-      expect(fixture.vkey).to.deep.equal(vkey);
-      expect(fixture.publicSignals).to.deep.equal(vectors.presentation.publicSignals);
-      expect(await snarkjs.groth16.verify(vkey, fixture.publicSignals, fixture.proof)).to.equal(true);
-      expect(fixture.solidity).to.deep.equal(await solidityCallData(fixture.proof, fixture.publicSignals));
-    });
+    for (const [fixtureName, name] of [["devProof", "presentation"], ["datedDevProof", "datedPresentation"]] as const) {
+      it(`the ${fixtureName} fixture verifies against the tracked vkey`, async (): Promise<void> => {
+        const fixture = vectors[fixtureName];
+        if (!fixture) throw new Error(`the vectors have no ${fixtureName}, run: bash circom/v2/build.sh`);
+        expect(fixture.vkeyHash).to.equal(manifest.vkeyHash);
+        expect(fixture.zkeySha256).to.equal(manifest.zkeySha256);
+        expect(fixture.vkey).to.deep.equal(vkey);
+        expect(fixture.publicSignals).to.deep.equal(vectors[name].publicSignals);
+        expect(await snarkjs.groth16.verify(vkey, fixture.publicSignals, fixture.proof)).to.equal(true);
+        expect(fixture.solidity).to.deep.equal(await solidityCallData(fixture.proof, fixture.publicSignals));
+      });
+    }
 
     it("B still proves after A is revoked", async (): Promise<void> => {
-      const final = leavesAfterStep(8);
-      expect(final[1]).to.equal(0n);
-      expect(rootAndPath(final, 0).root.toString()).to.equal(vectors.tree.final.root);
+      const final = entriesAfterStep(8);
+      expect(final[1].revokedAt).to.not.equal(LIVE);
+      expect(rootAndPath(final.map(hashEntry), 0).root.toString()).to.equal(vectors.tree.final.root);
       const mask = Array<number>(16).fill(0);
       mask[0] = 1;
-      const input = statementInput({ holder: 0, leaves: final, mask, triples: [[0, 0, 0n], [0, 0, 0n]], nonce: 77n, tagSalt: 99n });
+      const input = statementInput({ holder: 0, entries: final, mask, triples: [[0, 0, 0n], [0, 0, 0n]], nonce: 77n, tagSalt: 99n });
       const { proof, publicSignals } = await snarkjs.groth16.fullProve(input, wasm, zkey);
       expect(publicSignals[0]).to.equal(vectors.tree.final.root);
       expect(await snarkjs.groth16.verify(proverVkey, publicSignals, proof)).to.equal(true);
     });
 
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 7; i++) {
       it(`rejects the honest proof with ${nameOf(i)} changed`, async (): Promise<void> => {
         const pub = honest.publicSignals.slice();
         pub[i] = (BigInt(pub[i]) + 1n).toString();
@@ -358,36 +380,113 @@ describe("KNR-2 circuit kanon_nonrev_v2 (dev setup)", function (): void {
     });
   });
 
-  describe("revoked leaf", (): void => {
+  describe("dates", (): void => {
+    const A = 1;
     const mask = Array<number>(16).fill(0);
     const none: Triple[] = [[0, 0, 0n], [0, 0, 0n]];
+    const base = { mask, triples: none, nonce: 5n, tagSalt: 6n };
+    const at = (entries: Entry[], asOf: bigint, holder = A): Input => statementInput({ ...base, holder, entries, asOf });
 
-    it("A's leaf against the root after its revoke fails witness generation", async (): Promise<void> => {
-      const after = leavesAfterStep(7);
-      const input = statementInput({ holder: 1, leaves: after, mask, triples: none, nonce: 5n, tagSalt: 6n });
-      expect(input.root.toString()).to.equal(vectors.tree.steps[6].root);
-      await expectWitnessFailure(input, LINE.root);
+    it("a revoked entry opens for exactly issuedAt <= asOf < revokedAt, and never for NOW", async (): Promise<void> => {
+      const entries = entriesAfterStep(8);
+      const { issuedAt, revokedAt } = entries[A];
+      for (const asOf of [issuedAt, revokedAt - 1n]) await witness(at(entries, asOf));
+      for (const asOf of [0n, issuedAt - 1n]) await expectWitnessFailure(at(entries, asOf), LINE.issued);
+      for (const asOf of [revokedAt, NOW, LIVE]) await expectWitnessFailure(at(entries, asOf), LINE.live);
     });
 
-    it("control: A's leaf still opens the root from before its revoke", async (): Promise<void> => {
-      const before = leavesAfterStep(6);
-      const input = statementInput({ holder: 1, leaves: before, mask, triples: none, nonce: 5n, tagSalt: 6n });
+    it("a live entry opens for every asOf from issuedAt to NOW, and not for LIVE", async (): Promise<void> => {
+      const entries = entriesAfterStep(8);
+      const { issuedAt } = entries[0];
+      for (const asOf of [issuedAt, issuedAt + 1n, NOW]) await witness(at(entries, asOf, 0));
+      await expectWitnessFailure(at(entries, issuedAt - 1n, 0), LINE.issued);
+      await expectWitnessFailure(at(entries, LIVE, 0), LINE.live);
+    });
+
+    it("an entry inserted and revoked in one block opens for no asOf", async (): Promise<void> => {
+      const entries = entriesAfterStep(8);
+      const t = entries[A].issuedAt;
+      entries[A].revokedAt = t;
+      await expectWitnessFailure(at(entries, t - 1n), LINE.issued);
+      await expectWitnessFailure(at(entries, t), LINE.live);
+      await expectWitnessFailure(at(entries, t + 1n), LINE.live);
+    });
+
+    it("the same entry opens the root from before its revoke for NOW", async (): Promise<void> => {
+      const input = at(entriesAfterStep(6), NOW);
       expect(input.root.toString()).to.equal(vectors.tree.steps[5].root);
       await witness(input);
+    });
+
+    it("other dates than the recorded ones do not open the root", async (): Promise<void> => {
+      const entries = entriesAfterStep(8);
+      const { issuedAt } = entries[A];
+      const honestInput = at(entries, issuedAt);
+      await expectWitnessFailure({ ...honestInput, revokedAt: LIVE, asOf: NOW }, LINE.root);
+      await expectWitnessFailure({ ...honestInput, issuedAt: issuedAt - 1n, asOf: issuedAt - 1n }, LINE.root);
+    });
+
+    it("no other split of the packed dates opens, modulo 2^64 or the field", async (): Promise<void> => {
+      const entries = entriesAfterStep(8);
+      const { issuedAt, revokedAt } = entries[A];
+      const honestInput = at(entries, issuedAt);
+      const shift = 2n ** 64n;
+      const inverse = ((): bigint => {
+        let [r0, r1, t0, t1] = [F, shift, 0n, 1n];
+        while (r1 !== 0n) {
+          const q = r0 / r1;
+          [r0, r1, t0, t1] = [r1, r0 - q * r1, t1, t0 - q * t1];
+        }
+        return ((t0 % F) + F) % F;
+      })();
+      const aliases: [bigint, bigint][] = [
+        [issuedAt + shift, revokedAt - 1n],
+        [issuedAt + revokedAt * shift, 0n],
+        [F - shift + issuedAt, revokedAt + 1n],
+        [0n, (revokedAt + issuedAt * inverse) % F],
+      ];
+      for (const [i, r] of aliases) {
+        expect((i + r * shift) % F).to.equal((issuedAt + revokedAt * shift) % F);
+        await expectWitnessFailure({ ...honestInput, issuedAt: i, revokedAt: r }, LINE.range);
+      }
+    });
+
+    it("an asOf at or above 2^64 is out of range", async (): Promise<void> => {
+      const entries = entriesAfterStep(8);
+      for (const asOf of [2n ** 64n, F - 1n]) await expectWitnessFailure(at(entries, asOf, 0), LINE.range);
+    });
+
+    it("an old format leaf, a node or an empty slot is not an entry", async (): Promise<void> => {
+      const raw = entriesAfterStep(4).map((e) => e.leaf);
+      const undated = rootAndPath(raw, A);
+      const honestInput = at(entriesAfterStep(4), NOW);
+      await expectWitnessFailure({ ...honestInput, root: undated.root, pathElements: undated.path }, LINE.root);
+      await expectWitnessFailure({ ...honestInput, leafIndex: 7, pathElements: rootAndPath(entriesAfterStep(4).map(hashEntry), 7).path }, LINE.root);
+    });
+
+    it("a dated proof only verifies for its own asOf", async (): Promise<void> => {
+      const entries = entriesAfterStep(8);
+      const asOf = entries[A].revokedAt - 1n;
+      const { proof, publicSignals } = await snarkjs.groth16.fullProve(at(entries, asOf), wasm, zkey);
+      expect(publicSignals[6]).to.equal(asOf.toString());
+      expect(await snarkjs.groth16.verify(proverVkey, publicSignals, proof)).to.equal(true);
+      for (const other of [NOW, asOf - 1n, asOf + 1n, entries[A].revokedAt]) {
+        expect(await snarkjs.groth16.verify(proverVkey, [...publicSignals.slice(0, 6), other.toString()], proof)).to.equal(false);
+      }
     });
   });
 
   describe("unlinkability (NFR-007)", (): void => {
-    it("two presentations of one credential share only the tree state, the cred def and the revealed statement", async (): Promise<void> => {
-      const final = leavesAfterStep(8);
+    it("two presentations of one credential share only the tree state, the cred def, the revealed statement and the moment asked about", async (): Promise<void> => {
+      const final = entriesAfterStep(8);
       const mask = Array<number>(16).fill(0);
       const none: Triple[] = [[0, 0, 0n], [0, 0, 0n]];
       const prove = (nonce: bigint, tagSalt: bigint): Promise<{ proof: snarkjs.Groth16Proof; publicSignals: string[] }> =>
-        snarkjs.groth16.fullProve(statementInput({ holder: 0, leaves: final, mask, triples: none, nonce, tagSalt }), wasm, zkey);
+        snarkjs.groth16.fullProve(statementInput({ holder: 0, entries: final, mask, triples: none, nonce, tagSalt }), wasm, zkey);
       const one = await prove(11n, 12n);
       const two = await prove(21n, 22n);
       const shared = one.publicSignals.map((v, i) => (v === two.publicSignals[i] ? nameOf(i) : null)).filter((n) => n !== null);
-      expect(shared).to.deep.equal(["root", "credDefFelt", "revealDigest"]);
+      expect(shared).to.deep.equal(["root", "credDefFelt", "revealDigest", "asOf"]);
       const otherHolder = vectors.holders[1].attrs.map(BigInt);
       expect(one.publicSignals[3]).to.equal(digest(otherHolder, mask, none).toString());
       expect(one.proof.pi_a).to.not.deep.equal(two.proof.pi_a);

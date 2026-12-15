@@ -28,7 +28,7 @@ import {
   unpause,
   uuidV4,
 } from "./helpers";
-import { CHUNK_BITS, DEPTH, Hash3, P, PoseidonTree, Q, poseidon3, rootFromChunk, vectors } from "./revocationTree";
+import { DEPTH, ENTRY_TAG, Entry, Hash3, LIVE, NOW, P, PoseidonTree, Q, poseidon3, rootFromChunk, vectors } from "./revocationTree";
 import { IKanonRevocationRegistry, KanonNrVerifierV2, MockKanonNrVerifier } from "../../typechain-types";
 
 const NO_REV = "0x" + "00".repeat(16);
@@ -40,13 +40,15 @@ const Result = {
   ROOT_NOT_ACCEPTED: 4n,
   NO_VERIFIER: 5n,
   PROOF_INVALID: 6n,
+  INVALID_AS_OF: 7n,
 } as const;
-const MAX_INSERT = 256;
+const MAX_INSERT = 128;
+const CIRCUIT = 2;
 const MAX_REVOKE = 32;
 const CAPACITY = 2 ** 24;
 const BLOCK_GAS = 100_000_000n;
 const GAS_BUDGET = 80_000_000n;
-const STORAGE = erc7201Slot("kanon.v2.KanonRevocationRegistry");
+const STORAGE = erc7201Slot("kanon.v2.KanonRevocationRegistry.dated");
 const REGS_SLOT = BigInt(STORAGE) + 30n;
 
 type Proof = IKanonRevocationRegistry.NonRevocationProofStruct;
@@ -54,6 +56,7 @@ type Proof = IKanonRevocationRegistry.NonRevocationProofStruct;
 interface TreeStep {
   step: number;
   op: string;
+  time: number;
   leaves?: string[];
   indices?: number[];
   root: string;
@@ -117,6 +120,18 @@ async function latestTimestamp(): Promise<number> {
   return (await ethers.provider.getBlock("latest"))!.timestamp;
 }
 
+async function inOneBlock(send: () => Promise<void>, timestamp?: number): Promise<number> {
+  await network.provider.send("evm_setAutomine", [false]);
+  try {
+    await send();
+    if (timestamp !== undefined) await time.setNextBlockTimestamp(timestamp);
+    await mine();
+  } finally {
+    await network.provider.send("evm_setAutomine", [true]);
+  }
+  return latestTimestamp();
+}
+
 describe("KanonRevocationRegistry", function () {
   let f: Fixture;
   let reg: Registries;
@@ -138,8 +153,10 @@ describe("KanonRevocationRegistry", function () {
   async function insert(leaves: bigint[], credDefId = f.credDefId, t: PoseidonTree = tree): Promise<ContractTransactionReceipt> {
     const first = Number((await reg.revocations.registryOf(f.issuerOrg, credDefId)).nextIndex);
     const tx = await reg.revocations.connect(f.issuerMember).insertLeaves(f.issuerOrg, credDefId, leaves, { gasLimit: BLOCK_GAS });
-    leaves.forEach((leaf, i) => t.set(first + i, leaf));
-    return (await tx.wait())!;
+    const receipt = (await tx.wait())!;
+    const at = (await receipt.getBlock()).timestamp;
+    leaves.forEach((leaf, i) => t.insert(first + i, leaf, at));
+    return receipt;
   }
 
   async function revoke(
@@ -149,8 +166,10 @@ describe("KanonRevocationRegistry", function () {
     t: PoseidonTree = tree,
   ): Promise<ContractTransactionReceipt> {
     const tx = await reg.revocations.connect(signer).revoke(f.issuerOrg, credDefId, indices, { gasLimit: BLOCK_GAS });
-    for (const i of indices) t.set(i, 0n);
-    return (await tx.wait())!;
+    const receipt = (await tx.wait())!;
+    const at = (await receipt.getBlock()).timestamp;
+    for (const i of indices) t.revoke(i, at);
+    return receipt;
   }
 
   async function root(credDefId = f.credDefId): Promise<bigint> {
@@ -193,9 +212,21 @@ describe("KanonRevocationRegistry", function () {
       expect(await r.DEPTH()).to.equal(BigInt(vectors.constants.depth));
       expect(await r.NODE_TAG()).to.equal(BigInt(vectors.constants.tags.NODE_TAG));
       expect(await r.CHUNK_BITS()).to.equal(BigInt(vectors.constants.chunkBits));
+      expect(await r.ENTRY_TAG()).to.equal(ENTRY_TAG);
+      expect(await r.LIVE()).to.equal(LIVE);
+      expect(await r.NOW()).to.equal(NOW);
+      expect(MAX_INSERT).to.equal(vectors.constants.maxInsert);
+      expect(await r.activeCircuit()).to.equal(BigInt(vectors.constants.circuitId));
       expect(await r.MAX_INSERT()).to.equal(BigInt(MAX_INSERT));
       expect(await r.MAX_REVOKE()).to.equal(BigInt(MAX_REVOKE));
       expect(await r.MAX_GRACE_SECONDS()).to.equal(600n);
+    });
+
+    it("entry hashes match the vectors", async function () {
+      for (const e of vectors.entryHashes) {
+        expect(BigInt(e.times)).to.equal(BigInt(e.issuedAt) + BigInt(e.revokedAt) * 2n ** 64n);
+        expect(await reg.hasher.hash([ENTRY_TAG, BigInt(e.leaf), BigInt(e.times)])).to.equal(BigInt(e.entry));
+      }
     });
 
     it("credDefFelt is key(org, credDef) mod p", async function () {
@@ -208,6 +239,7 @@ describe("KanonRevocationRegistry", function () {
 
     it("replays the vector script of 5 inserts, 2 revokes and 1 insert", async function () {
       for (const step of STEPS) {
+        await time.setNextBlockTimestamp(step.time);
         if (step.op === "insert") {
           await insert(step.leaves!.map(BigInt));
         } else {
@@ -220,27 +252,28 @@ describe("KanonRevocationRegistry", function () {
         expect(r.revokedCount).to.equal(BigInt(step.revokedCount));
         expect(tree.root()).to.equal(BigInt(step.root));
       }
-      const [leaves, upper, chunkRoot, epoch, next] = await reg.revocations.chunk(f.issuerOrg, f.credDefId, 0);
+      const [leaves, times, upper, chunkRoot, epoch, next] = await reg.revocations.chunk(f.issuerOrg, f.credDefId, 0);
       const fin = vectors.tree.final;
       expect(leaves.map(String)).to.deep.equal(fin.chunk0.leaves);
+      expect(times.map(String)).to.deep.equal(fin.chunk0.times);
       expect(upper.map(String)).to.deep.equal(fin.chunk0.upperSiblings);
       expect([chunkRoot, epoch, next]).to.deep.equal([BigInt(fin.root), BigInt(fin.revEpoch), BigInt(fin.nextIndex)]);
-      for (const live of fin.livePaths) {
-        expect(tree.path(live.index).map(String)).to.deep.equal(live.pathElements);
-        expect(await reg.revocations.leafAt(f.issuerOrg, f.credDefId, live.index)).to.equal(BigInt(live.leaf));
+      for (const e of [...fin.livePaths, ...fin.revokedPaths]) {
+        expect(tree.path(e.index).map(String)).to.deep.equal(e.pathElements);
+        const onChain = await reg.revocations.entryAt(f.issuerOrg, f.credDefId, e.index);
+        expect([...onChain]).to.deep.equal([BigInt(e.leaf), BigInt(e.issuedAt), BigInt(e.revokedAt)]);
+        expect(await reg.revocations.nodeAt(f.issuerOrg, f.credDefId, 0, e.index)).to.equal(BigInt(e.entry));
       }
     });
 
-    it("re-tags a recurring root with the current epoch", async function () {
-      const rec = vectors.tree.recurringRoot;
-      for (const step of STEPS.slice(0, rec.recurredAfterStep)) {
-        if (step.op === "insert") await insert(step.leaves!.map(BigInt));
-        else await revoke(step.indices!);
-      }
-      expect(await root()).to.equal(BigInt(rec.root));
-      expect((await reg.revocations.registryOf(f.issuerOrg, f.credDefId)).revEpoch).to.equal(BigInt(rec.epoch));
-      await time.increase(GRACE_SECONDS * 10);
-      expect(await acceptable(BigInt(rec.root))).to.equal(true);
+    it("the root from before a credential's insert does not come back when that credential is revoked", async function () {
+      await insert([randomLeaf()]);
+      const before = await root();
+      await insert([randomLeaf()]);
+      await revoke([1]);
+      expect(await root()).to.not.equal(before);
+      await time.increase(GRACE_SECONDS + 1);
+      expect(await acceptable(before)).to.equal(false);
     });
 
     it("the vector copy matches sdk/test/vectors when the sdk is checked out next to contracts", async function () {
@@ -266,10 +299,11 @@ describe("KanonRevocationRegistry", function () {
           }
           expect(await root(), `seed ${seed} op ${op}`).to.equal(tree.root());
         }
-        const [leaves, upper, chunkRoot] = await reg.revocations.chunk(f.issuerOrg, f.credDefId, 0);
+        const [leaves, times, upper, chunkRoot] = await reg.revocations.chunk(f.issuerOrg, f.credDefId, 0);
         expect([...leaves]).to.deep.equal(Array.from({ length: 256 }, (_, i) => tree.leaf(i)));
+        expect([...times]).to.deep.equal(Array.from({ length: 256 }, (_, i) => tree.times(i)));
         expect([...upper]).to.deep.equal(tree.upperSiblings(0));
-        expect(rootFromChunk(hash, 0, [...leaves], [...upper])).to.equal(chunkRoot);
+        expect(rootFromChunk(hash, 0, [...leaves], [...times], [...upper])).to.equal(chunkRoot);
         for (const [level, index] of [[1, 0], [3, 1], [8, 0], [23, 1]]) {
           expect(await reg.revocations.nodeAt(f.issuerOrg, f.credDefId, level, index)).to.equal(tree.node(level, index));
         }
@@ -277,14 +311,15 @@ describe("KanonRevocationRegistry", function () {
     }
 
     it("chunk 1 and its upper siblings match after crossing 256 leaves", async function () {
-      await insert(Array.from({ length: MAX_INSERT }, () => randomLeaf()));
+      for (let i = 0; i < 256 / MAX_INSERT; i++) await insert(Array.from({ length: MAX_INSERT }, () => randomLeaf()));
       await insert(Array.from({ length: 40 }, () => randomLeaf()));
       await revoke([3, 255, 256, 290]);
       for (const c of [0, 1, 2]) {
-        const [leaves, upper, chunkRoot, , next] = await reg.revocations.chunk(f.issuerOrg, f.credDefId, c);
+        const [leaves, times, upper, chunkRoot, , next] = await reg.revocations.chunk(f.issuerOrg, f.credDefId, c);
         expect([...leaves]).to.deep.equal(Array.from({ length: 256 }, (_, i) => tree.leaf(c * 256 + i)));
+        expect([...times]).to.deep.equal(Array.from({ length: 256 }, (_, i) => tree.times(c * 256 + i)));
         expect([...upper]).to.deep.equal(tree.upperSiblings(c));
-        expect(rootFromChunk(hash, c, [...leaves], [...upper])).to.equal(tree.root());
+        expect(rootFromChunk(hash, c, [...leaves], [...times], [...upper])).to.equal(tree.root());
         expect(chunkRoot).to.equal(tree.root());
         expect(next).to.equal(296n);
       }
@@ -298,8 +333,8 @@ describe("KanonRevocationRegistry", function () {
       await revoke([CAPACITY - 1, 0]);
       expect(await root()).to.equal(tree.root());
       const last = 2 ** 16 - 1;
-      const [leaves, upper] = await reg.revocations.chunk(f.issuerOrg, f.credDefId, last);
-      expect(rootFromChunk(hash, last, [...leaves], [...upper])).to.equal(tree.root());
+      const [leaves, times, upper] = await reg.revocations.chunk(f.issuerOrg, f.credDefId, last);
+      expect(rootFromChunk(hash, last, [...leaves], [...times], [...upper])).to.equal(tree.root());
     });
   });
 
@@ -401,15 +436,10 @@ describe("KanonRevocationRegistry", function () {
     it("two revokes mined in one block keep the old root for the grace period", async function () {
       await insert([randomLeaf(), randomLeaf(), randomLeaf()]);
       const r0 = await root();
-      await network.provider.send("evm_setAutomine", [false]);
-      try {
+      const t = await inOneBlock(async () => {
         await reg.revocations.connect(f.issuerMember).revoke(f.issuerOrg, f.credDefId, [0], { gasLimit: 10_000_000n });
         await reg.revocations.connect(f.issuerMember).revoke(f.issuerOrg, f.credDefId, [1], { gasLimit: 10_000_000n });
-        await mine();
-      } finally {
-        await network.provider.send("evm_setAutomine", [true]);
-      }
-      const t = await latestTimestamp();
+      });
       const state = await reg.revocations.registryOf(f.issuerOrg, f.credDefId);
       expect(state.revEpoch).to.equal(2n);
       expect(state.revokedCount).to.equal(2n);
@@ -429,7 +459,7 @@ describe("KanonRevocationRegistry", function () {
       let next = 0;
       const snapshot = async (): Promise<void> => {
         const state = await reg.revocations.registryOf(f.issuerOrg, f.credDefId);
-        const live = Array.from({ length: next }, (_, i) => i).filter((i) => tree.leaf(i) !== 0n);
+        const live = Array.from({ length: next }, (_, i) => i).filter((i) => tree.isLive(i));
         roots.push({ root: state.root, epoch: Number(state.revEpoch), live });
       };
       for (let op = 0; op < 40; op++) {
@@ -439,7 +469,7 @@ describe("KanonRevocationRegistry", function () {
           next += n;
         } else {
           const indices = Array.from({ length: 1 + Math.floor(rnd() * 3) }, () => Math.floor(rnd() * next));
-          const fresh = indices.filter((i) => tree.leaf(i) !== 0n);
+          const fresh = indices.filter((i) => tree.isLive(i));
           await revoke(indices);
           if (fresh.length > 0) {
             const t = await latestTimestamp();
@@ -523,27 +553,32 @@ describe("KanonRevocationRegistry", function () {
       await insert([randomLeaf(), randomLeaf(), randomLeaf(), randomLeaf()]);
     });
 
-    it("takes only indices, zeroes the leaf and matches the JS tree", async function () {
+    it("takes only indices, records the block time and matches the JS tree", async function () {
       const frag = reg.revocations.interface.getFunction("revoke")!;
       expect(frag.inputs.map((i) => i.type)).to.deep.equal(["bytes16", "bytes16", "uint32[]"]);
       const r = reg.revocations.connect(f.issuerMember);
       expect(await r.revoke.staticCall(f.issuerOrg, f.credDefId, [2])).to.equal(1n);
-      const tx = r.revoke(f.issuerOrg, f.credDefId, [2]);
-      tree.set(2, 0n);
+      const issued = await reg.revocations.entryAt(f.issuerOrg, f.credDefId, 2);
+      const tx = await r.revoke(f.issuerOrg, f.credDefId, [2]);
+      const at = await latestTimestamp();
+      tree.revoke(2, at);
       await expect(tx).to.emit(reg.revocations, "LeafRevoked").withArgs(key, 2);
       await expect(tx).to.emit(reg.revocations, "RootUpdated").withArgs(key, tree.root(), 1, 4, 1);
-      expect(await reg.revocations.leafAt(f.issuerOrg, f.credDefId, 2)).to.equal(0n);
+      expect([...(await reg.revocations.entryAt(f.issuerOrg, f.credDefId, 2))]).to.deep.equal([issued.leaf, issued.issuedAt, BigInt(at)]);
       expect(await root()).to.equal(tree.root());
     });
 
-    it("revoking twice is a no-op with no epoch bump", async function () {
+    it("revoking twice is a no-op that keeps the first date, with no epoch bump", async function () {
       await revoke([1]);
       const before = await reg.revocations.registryOf(f.issuerOrg, f.credDefId);
+      const entry = await reg.revocations.entryAt(f.issuerOrg, f.credDefId, 1);
+      await time.increase(100);
       const r = reg.revocations.connect(f.issuerMember);
       expect(await r.revoke.staticCall(f.issuerOrg, f.credDefId, [1, 1])).to.equal(0n);
       await expect(r.revoke(f.issuerOrg, f.credDefId, [1])).to.not.emit(reg.revocations, "RootUpdated");
       const after = await reg.revocations.registryOf(f.issuerOrg, f.credDefId);
       expect(after).to.deep.equal(before);
+      expect(await reg.revocations.entryAt(f.issuerOrg, f.credDefId, 1)).to.deep.equal(entry);
     });
 
     it("counts a repeated index in one batch once", async function () {
@@ -600,7 +635,7 @@ describe("KanonRevocationRegistry", function () {
     it("works for GOVERNANCE_ROLE, which is not an org member", async function () {
       expect(await reg.orgs.isMember(f.issuerOrg, reg.roles.governance.address)).to.equal(false);
       await revoke([3], reg.roles.governance);
-      expect(await reg.revocations.leafAt(f.issuerOrg, f.credDefId, 3)).to.equal(0n);
+      expect((await reg.revocations.entryAt(f.issuerOrg, f.credDefId, 3)).revokedAt).to.equal(BigInt(await latestTimestamp()));
     });
 
     it("rejects a non-member, a former member and other role holders", async function () {
@@ -640,31 +675,33 @@ describe("KanonRevocationRegistry", function () {
       const r = reg.revocations.connect(f.issuerMember);
       const leaves = [randomLeaf(), randomLeaf()];
       expect(await r.insertLeaves.staticCall(f.issuerOrg, f.credDefId, leaves)).to.equal(0n);
-      const tx = r.insertLeaves(f.issuerOrg, f.credDefId, leaves);
-      leaves.forEach((l, i) => tree.set(i, l));
-      await expect(tx).to.emit(reg.revocations, "RevocationRegistryCreated").withArgs(key, f.issuerOrg, f.credDefId, 1);
+      const tx = await r.insertLeaves(f.issuerOrg, f.credDefId, leaves);
+      const at = await latestTimestamp();
+      leaves.forEach((l, i) => tree.insert(i, l, at));
+      await expect(tx).to.emit(reg.revocations, "RevocationRegistryCreated").withArgs(key, f.issuerOrg, f.credDefId, CIRCUIT);
       await expect(tx).to.emit(reg.revocations, "LeafInserted").withArgs(key, 0, leaves[0]);
       await expect(tx).to.emit(reg.revocations, "LeafInserted").withArgs(key, 1, leaves[1]);
       await expect(tx).to.emit(reg.revocations, "RootUpdated").withArgs(key, tree.root(), 0, 2, 0);
       const state = await reg.revocations.registryOf(f.issuerOrg, f.credDefId);
       expect(state.exists).to.equal(true);
-      expect(state.circuit).to.equal(1n);
+      expect(state.circuit).to.equal(BigInt(CIRCUIT));
       expect(state.createdAt).to.equal(BigInt(await latestTimestamp()));
       expect([state.nextIndex, state.revokedCount, state.revEpoch, state.revEpochStartedAt]).to.deep.equal([2n, 0n, 0n, 0n]);
 
       const more = [randomLeaf()];
       expect(await r.insertLeaves.staticCall(f.issuerOrg, f.credDefId, more)).to.equal(2n);
       await expect(r.insertLeaves(f.issuerOrg, f.credDefId, more)).to.not.emit(reg.revocations, "RevocationRegistryCreated");
-      tree.set(2, more[0]);
+      tree.insert(2, more[0], await latestTimestamp());
       expect(await root()).to.equal(tree.root());
-      expect(await reg.revocations.leafAt(f.issuerOrg, f.credDefId, 2)).to.equal(more[0]);
+      expect([...(await reg.revocations.entryAt(f.issuerOrg, f.credDefId, 2))]).to.deep.equal([more[0], BigInt(await latestTimestamp()), LIVE]);
     });
 
     it("a missing registry reads as empty", async function () {
       const state = await reg.revocations.registryOf(f.issuerOrg, f.credDefId);
       expect(state.exists).to.equal(false);
-      const [, , chunkRoot, epoch, next] = await reg.revocations.chunk(f.issuerOrg, f.credDefId, 0);
+      const [leaves, times, , chunkRoot, epoch, next] = await reg.revocations.chunk(f.issuerOrg, f.credDefId, 0);
       expect([chunkRoot, epoch, next]).to.deep.equal([BigInt(vectors.zeroRoot), 0n, 0n]);
+      expect([...leaves, ...times].every((v) => v === 0n)).to.equal(true);
       expect(await acceptable(BigInt(vectors.zeroRoot))).to.equal(false);
     });
 
@@ -818,8 +855,8 @@ describe("KanonRevocationRegistry", function () {
       return reg.revocations.credDefFelt(f.issuerOrg, credDefId);
     }
 
-    async function accepted(verifier: MockKanonNrVerifier, r: bigint, credDefId = f.credDefId): Promise<Proof> {
-      await verifier.accept(words, [r, await credDefFelt(credDefId), nonce, revealDigest, presentationTag, tagSalt]);
+    async function accepted(verifier: MockKanonNrVerifier, r: bigint, credDefId = f.credDefId, asOf = NOW): Promise<Proof> {
+      await verifier.accept(words, [r, await credDefFelt(credDefId), nonce, revealDigest, presentationTag, tagSalt, asOf]);
       return { proof: words, root: r, nonce, revealDigest, presentationTag, tagSalt };
     }
 
@@ -853,8 +890,14 @@ describe("KanonRevocationRegistry", function () {
     });
 
     it("binds credDefFelt from the contract, so the proof fails on another cred def with the same root", async function () {
-      const same = [tree.leaf(0), tree.leaf(1), tree.leaf(2)];
-      await insert(same, f.otherCredDefId, new PoseidonTree(hash));
+      f = await loadFixture(setup);
+      reg = f.reg;
+      const same = [randomLeaf(), randomLeaf()];
+      await inOneBlock(async () => {
+        for (const id of [f.credDefId, f.otherCredDefId]) {
+          await reg.revocations.connect(f.issuerMember).insertLeaves(f.issuerOrg, id, same, { gasLimit: 10_000_000n });
+        }
+      });
       expect(await root(f.otherCredDefId)).to.equal(await root());
       const p = await accepted(reg.verifier, await root());
       expect(await verify(p)).to.equal(Result.OK);
@@ -901,6 +944,129 @@ describe("KanonRevocationRegistry", function () {
       await time.increase(GRACE_SECONDS + 1);
       expect(await verify(p)).to.equal(Result.ROOT_NOT_ACCEPTED);
       expect(await verify(await accepted(reg.verifier, await root()))).to.equal(Result.OK);
+    });
+
+    async function verifyAt(asOf: bigint | number, p: Proof): Promise<bigint> {
+      return reg.revocations.verifyNonRevocationAt(f.issuerOrg, f.credDefId, asOf, p);
+    }
+
+    /// The root is checked before the proof, so a junk proof tells the two apart without a transaction that moves the clock.
+    async function rootOk(r: bigint, asOf: bigint): Promise<boolean> {
+      const result = await verifyAt(asOf, { proof: words, root: r, nonce, revealDigest, presentationTag, tagSalt });
+      expect([Result.PROOF_INVALID, Result.ROOT_NOT_ACCEPTED]).to.include(result);
+      return result === Result.PROOF_INVALID;
+    }
+
+    it("INVALID_AS_OF for zero, the head's own second and anything later", async function () {
+      const p = await accepted(reg.verifier, await root());
+      const head = await latestTimestamp();
+      for (const asOf of [0n, BigInt(head), BigInt(head) + 1n, NOW, LIVE]) {
+        expect(await verifyAt(asOf, p), String(asOf)).to.equal(Result.INVALID_AS_OF);
+      }
+      const q = await accepted(reg.verifier, await root(), f.credDefId, BigInt(head));
+      expect(await verifyAt(head, q), "the next block makes it a past second").to.equal(Result.OK);
+    });
+
+    it("asOf is a public input: a now proof is not a dated proof, and one date is not another", async function () {
+      await mine();
+      const past = BigInt(await latestTimestamp()) - 1n;
+      const now = await accepted(reg.verifier, await root());
+      expect(await verify(now)).to.equal(Result.OK);
+      expect(await verifyAt(past, now)).to.equal(Result.PROOF_INVALID);
+      const dated = await accepted(reg.verifier, await root(), f.credDefId, past);
+      expect(await verifyAt(past, dated)).to.equal(Result.OK);
+      expect(await verifyAt(past - 1n, dated)).to.equal(Result.PROOF_INVALID);
+      expect(await verify(dated)).to.equal(Result.PROOF_INVALID);
+    });
+
+    it("gives the other results of verifyNonRevocation too", async function () {
+      await mine();
+      const past = BigInt(await latestTimestamp()) - 1n;
+      const p = await accepted(reg.verifier, await root(), f.credDefId, past);
+      const at = (credDefId: string, q: Proof): Promise<bigint> =>
+        reg.revocations.verifyNonRevocationAt(f.issuerOrg, credDefId, past, q);
+      expect(await at(f.plainCredDefId, p)).to.equal(Result.NOT_REVOCABLE);
+      expect(await at(f.otherCredDefId, p)).to.equal(Result.NO_REGISTRY);
+      expect(await at(f.credDefId, { ...p, nonce: P })).to.equal(Result.INPUT_OUT_OF_FIELD);
+      expect(await at(f.credDefId, { ...p, root: (p.root as bigint) + 1n })).to.equal(Result.ROOT_NOT_ACCEPTED);
+    });
+
+    it("an older root answers only for times before the revoke that ended its epoch, and only within the grace", async function () {
+      const r0 = await root();
+      await time.increase(100);
+      await revoke([0]);
+      const t1 = BigInt(await latestTimestamp());
+      const r1 = await root();
+      await time.increase(5);
+      await revoke([1]);
+      const t2 = BigInt(await latestTimestamp());
+      await time.increase(10);
+      expect(await acceptable(r0), "still fine for now").to.equal(true);
+      expect(await rootOk(r0, t1 - 1n)).to.equal(true);
+      expect(await rootOk(r0, t1)).to.equal(false);
+      expect(await rootOk(r0, t2 - 1n)).to.equal(false);
+      expect(await rootOk(r1, t1)).to.equal(true);
+      expect(await rootOk(r1, t2 - 1n)).to.equal(true);
+      expect(await rootOk(r1, t2)).to.equal(false);
+      for (const asOf of [1n, t1 - 1n, t1, t2, t2 + 5n]) expect(await rootOk(await root(), asOf)).to.equal(true);
+      await time.increaseTo(t1 + BigInt(GRACE_SECONDS) + 1n);
+      expect(await rootOk(r0, t1 - 1n)).to.equal(false);
+      expect(await rootOk(r1, t1)).to.equal(true);
+    });
+
+    it("property: root rule and circuit range together only ever answer what the list says about asOf", async function () {
+      skipUnderCoverage(this);
+      for (const seed of [3, 11, 29]) {
+        f = await loadFixture(setup);
+        reg = f.reg;
+        tree = new PoseidonTree(hash);
+        const rnd = mulberry32(seed);
+        const write = reg.revocations.connect(f.issuerMember);
+        const states: { root: bigint; entries: Entry[] }[] = [];
+        const times = new Set<bigint>();
+        let claims = 0;
+        for (let step = 0; step < 16; step++) {
+          let next = tree.entries.size;
+          const ops: { leaves?: bigint[]; indices?: number[] }[] = Array.from({ length: rnd() < 0.4 ? 3 : 1 }, () => {
+            if (next < 2 || rnd() < 0.5) {
+              const leaves = Array.from({ length: 1 + Math.floor(rnd() * 3) }, () => randomLeaf());
+              next += leaves.length;
+              return { leaves };
+            }
+            return { indices: [rnd() < 0.4 ? next - 1 : Math.floor(rnd() * next)] };
+          });
+          const at = await inOneBlock(async () => {
+            for (const op of ops) {
+              if (op.leaves) await write.insertLeaves(f.issuerOrg, f.credDefId, op.leaves, { gasLimit: 30_000_000n });
+              else await write.revoke(f.issuerOrg, f.credDefId, op.indices!, { gasLimit: 30_000_000n });
+            }
+          });
+          for (const op of ops) {
+            if (op.leaves) for (const leaf of op.leaves) tree.insert(tree.entries.size, leaf, at);
+            else tree.revoke(op.indices![0], at);
+            states.push({ root: tree.root(), entries: [...tree.entries.values()] });
+          }
+          expect(await root()).to.equal(tree.root());
+          for (const t of [at - 1, at, at + 1]) times.add(BigInt(t));
+          if (rnd() < 0.6) await time.increase(1 + Math.floor(rnd() * 40));
+
+          const head = BigInt(await latestTimestamp());
+          const truth = [...tree.entries.values()];
+          for (const asOf of [...times].filter((t) => t < head).slice(-9)) {
+            for (const state of states.slice(-12)) {
+              const ok = await rootOk(state.root, asOf);
+              const opens = (e: Entry): boolean => e.issuedAt <= asOf && asOf < e.revokedAt;
+              state.entries.forEach((e, i) => {
+                const claimed = ok && opens(e);
+                if (claimed) expect(opens(truth[i]), `seed ${seed} step ${step} leaf ${i} asOf ${asOf}`).to.equal(true);
+                if (claimed) claims++;
+              });
+              if (state.root === tree.root()) expect(ok).to.equal(true);
+            }
+          }
+        }
+        expect(claims).to.be.greaterThan(100);
+      }
     });
 
     it("works while paused and for any cred def status, since VER-001 covers status", async function () {
@@ -958,25 +1124,25 @@ describe("KanonRevocationRegistry", function () {
       expect(await root()).to.equal(tree.root());
     });
 
-    it("pins the circuit per tree: after setActiveCircuit(2) an old tree still uses verifier 1", async function () {
+    it("pins the circuit per tree: after setActiveCircuit(3) an old tree still uses verifier 2", async function () {
       const r = reg.revocations;
-      const v2 = await deployMockVerifier(ethers.id("vkey 2"), false);
-      await expect(r.connect(reg.roles.config).setVerifier(2, await v2.getAddress()))
+      const next = await deployMockVerifier(ethers.id("vkey 3"), false);
+      await expect(r.connect(reg.roles.config).setVerifier(3, await next.getAddress()))
         .to.emit(r, "VerifierSet")
-        .withArgs(2, await v2.getAddress(), ethers.id("vkey 2"), false);
-      await expect(r.connect(reg.roles.config).setActiveCircuit(2)).to.emit(r, "ActiveCircuitSet").withArgs(1, 2);
-      expect(await r.activeCircuit()).to.equal(2n);
+        .withArgs(3, await next.getAddress(), ethers.id("vkey 3"), false);
+      await expect(r.connect(reg.roles.config).setActiveCircuit(3)).to.emit(r, "ActiveCircuitSet").withArgs(2, 3);
+      expect(await r.activeCircuit()).to.equal(3n);
 
       const oldProof = await accepted(reg.verifier, await root());
       expect(await verify(oldProof)).to.equal(Result.OK);
-      expect((await r.registryOf(f.issuerOrg, f.credDefId)).circuit).to.equal(1n);
+      expect((await r.registryOf(f.issuerOrg, f.credDefId)).circuit).to.equal(2n);
 
       const tx = r.connect(f.issuerMember).insertLeaves(f.issuerOrg, f.otherCredDefId, [randomLeaf()]);
-      await expect(tx).to.emit(r, "RevocationRegistryCreated").withArgs(credDefKey(f.issuerOrg, f.otherCredDefId), f.issuerOrg, f.otherCredDefId, 2);
-      expect((await r.registryOf(f.issuerOrg, f.otherCredDefId)).circuit).to.equal(2n);
+      await expect(tx).to.emit(r, "RevocationRegistryCreated").withArgs(credDefKey(f.issuerOrg, f.otherCredDefId), f.issuerOrg, f.otherCredDefId, 3);
+      expect((await r.registryOf(f.issuerOrg, f.otherCredDefId)).circuit).to.equal(3n);
       const newProof = await accepted(reg.verifier, await root(f.otherCredDefId), f.otherCredDefId);
       expect(await verify(newProof, f.otherCredDefId)).to.equal(Result.PROOF_INVALID);
-      await accepted(v2, await root(f.otherCredDefId), f.otherCredDefId);
+      await accepted(next, await root(f.otherCredDefId), f.otherCredDefId);
       expect(await verify(newProof, f.otherCredDefId)).to.equal(Result.OK);
       expect(await verify(oldProof)).to.equal(Result.PROOF_INVALID);
       await accepted(reg.verifier, await root());
@@ -1001,13 +1167,24 @@ describe("KanonRevocationRegistry", function () {
       p: Proof;
     }
 
-    const devProof = (vectors as { devProof?: DevProof }).devProof;
+    const { devProof, datedDevProof } = vectors as { devProof?: DevProof; datedDevProof?: DevProof };
 
-    async function replay(r: Registries["revocations"], admin: HardhatEthersSigner, org: string, credDefId: string): Promise<void> {
+    async function replay(r: Registries["revocations"], admin: HardhatEthersSigner, org: string, credDefIds: string[]): Promise<void> {
+      const write = r.connect(admin);
       for (const step of STEPS) {
-        if (step.op === "insert") await r.connect(admin).insertLeaves(org, credDefId, step.leaves!.map(BigInt));
-        else await r.connect(admin).revoke(org, credDefId, step.indices!);
+        await inOneBlock(async () => {
+          for (const id of credDefIds) {
+            if (step.op === "insert") await write.insertLeaves(org, id, step.leaves!.map(BigInt), { gasLimit: 10_000_000n });
+            else await write.revoke(org, id, step.indices!, { gasLimit: 10_000_000n });
+          }
+        }, step.time);
       }
+    }
+
+    function unpack(fixture: DevProof): { proof: bigint[]; pub: bigint[]; p: Proof } {
+      const pub = fixture.solidity.pub.map(BigInt);
+      const proof = fixture.solidity.proof.map(BigInt);
+      return { proof, pub, p: { proof, root: pub[0], nonce: pub[2], revealDigest: pub[3], presentationTag: pub[4], tagSalt: pub[5] } };
     }
 
     async function devSetup(): Promise<Dev> {
@@ -1015,8 +1192,8 @@ describe("KanonRevocationRegistry", function () {
       const reg = base.reg;
       const r = reg.revocations;
       const real = await ethers.deployContract("KanonNrVerifierV2");
-      await r.connect(reg.roles.config).setVerifier(2, await real.getAddress());
-      await r.connect(reg.roles.config).setActiveCircuit(2);
+      await r.connect(reg.roles.config).setVerifier(3, await real.getAddress());
+      await r.connect(reg.roles.config).setActiveCircuit(3);
 
       const org = vectors.ids.issuerOrgId;
       const credDefId = vectors.ids.credDefUuid;
@@ -1026,14 +1203,11 @@ describe("KanonRevocationRegistry", function () {
       const schemaId = uuidV4();
       await reg.schemas.connect(admin).registerOrgSchema(org, schemaId, "Vector", "1.0", vectors.slots.attrNames);
       await reg.credDefs.connect(admin).registerCredDef(org, credDefId, org, schemaId, "t", "0x01", vectors.ids.revRegUuid);
-      await replay(r, admin, org, credDefId);
       const twin = uuidV4();
       await reg.credDefs.connect(admin).registerCredDef(org, twin, org, schemaId, "twin", "0x01", uuidV4());
-      await replay(r, admin, org, twin);
+      await replay(r, admin, org, [credDefId, twin]);
 
-      const pub = devProof!.solidity.pub.map(BigInt);
-      const proof = devProof!.solidity.proof.map(BigInt);
-      const p: Proof = { proof, root: pub[0], nonce: pub[2], revealDigest: pub[3], presentationTag: pub[4], tagSalt: pub[5] };
+      const { proof, pub, p } = unpack(devProof!);
       return { r, real, admin, org, credDefId, twin, proof, pub, p };
     }
 
@@ -1062,7 +1236,7 @@ describe("KanonRevocationRegistry", function () {
 
     it("replaying tree.steps gives the proof's root and credDefFelt, and the proof verifies", async function () {
       const state = await d.r.registryOf(d.org, d.credDefId);
-      expect(state.circuit).to.equal(2n);
+      expect(state.circuit).to.equal(3n);
       expect(state.root).to.equal(d.pub[0]);
       expect(state.revEpoch).to.equal(BigInt(STEPS[STEPS.length - 1].revEpoch));
       expect(await d.r.credDefFelt(d.org, d.credDefId)).to.equal(d.pub[1]);
@@ -1070,8 +1244,8 @@ describe("KanonRevocationRegistry", function () {
       expect(await check(d.p)).to.equal(Result.OK);
     });
 
-    it("the verifier rejects each of the 6 public inputs tampered", async function () {
-      for (let i = 0; i < 6; i++) {
+    it("the verifier rejects each of the 7 public inputs tampered", async function () {
+      for (let i = 0; i < 7; i++) {
         const pub = [...d.pub];
         pub[i] = (pub[i] + 1n) % P;
         expect(await verifyDirect(d.proof, pub), `public input ${i}`).to.equal(false);
@@ -1123,17 +1297,16 @@ describe("KanonRevocationRegistry", function () {
     });
 
     it("a bulk revoke split 32 + 1, 5 s apart, keeps an unrevoked holder's proof OK for the grace period", async function () {
-      // one extra leaf stays live, otherwise revoking all of them brings back the proof's root as the current state
-      const extra = Array.from({ length: 34 }, () => randomLeaf());
+      const extra = Array.from({ length: 33 }, () => randomLeaf());
       const first = Number((await d.r.registryOf(d.org, d.credDefId)).nextIndex);
       await d.r.connect(d.admin).insertLeaves(d.org, d.credDefId, extra);
       expect(await check(d.p)).to.equal(Result.OK);
-      const indices = extra.slice(1).map((_, i) => first + 1 + i);
+      const indices = extra.map((_, i) => first + i);
       await d.r.connect(d.admin).revoke(d.org, d.credDefId, indices.slice(0, MAX_REVOKE), { gasLimit: BLOCK_GAS });
       const t1 = await latestTimestamp();
       await time.increaseTo(t1 + 5);
       await d.r.connect(d.admin).revoke(d.org, d.credDefId, indices.slice(MAX_REVOKE), { gasLimit: BLOCK_GAS });
-      expect(await d.r.leafAt(d.org, d.credDefId, vectors.presentation.leafIndex)).to.not.equal(0n);
+      expect((await d.r.entryAt(d.org, d.credDefId, vectors.presentation.leafIndex)).revokedAt).to.equal(LIVE);
       expect(await check(d.p)).to.equal(Result.OK);
       await time.increaseTo(t1 + GRACE_SECONDS);
       expect(await check(d.p)).to.equal(Result.OK);
@@ -1147,16 +1320,37 @@ describe("KanonRevocationRegistry", function () {
       await time.increase(GRACE_SECONDS + 1);
       expect(await check(d.p)).to.equal(Result.ROOT_NOT_ACCEPTED);
     });
+
+    it("the dated proof of a credential revoked later holds for its own asOf only", async function () {
+      const { p, pub, proof } = unpack(datedDevProof!);
+      const asOf = BigInt(vectors.datedPresentation.asOf);
+      const at = (t: bigint, q = p): Promise<bigint> => d.r.verifyNonRevocationAt(d.org, d.credDefId, t, q);
+      const entry = await d.r.entryAt(d.org, d.credDefId, vectors.datedPresentation.leafIndex);
+      expect(entry.issuedAt).to.be.lessThan(asOf);
+      expect(entry.revokedAt).to.be.greaterThan(asOf).and.to.be.lessThan(LIVE);
+      expect(pub[6]).to.equal(asOf);
+      expect(await verifyDirect(proof, pub)).to.equal(true);
+      expect(await at(asOf)).to.equal(Result.OK);
+      expect(await check(p), "as a proof for now").to.equal(Result.PROOF_INVALID);
+      for (const t of [asOf - 1n, asOf + 1n, entry.revokedAt, entry.issuedAt]) expect(await at(t), String(t)).to.equal(Result.PROOF_INVALID);
+      expect(await at(asOf, d.p), "the now proof").to.equal(Result.PROOF_INVALID);
+      for (const gasLimit of [150_000n, 350_000n]) {
+        await expect(d.r.verifyNonRevocationAt(d.org, d.credDefId, asOf, p, { gasLimit })).to.be.revertedWithCustomError(
+          d.r,
+          "InsufficientVerifyGas",
+        );
+      }
+    });
   });
 
   describe("config", function () {
     it("initialize wires the first verifier, the hasher and the grace period", async function () {
       const r = reg.revocations;
-      expect(await r.verifierOf(1)).to.equal(await reg.verifier.getAddress());
-      expect(await r.verifierOf(2)).to.equal(ethers.ZeroAddress);
-      expect(await r.activeCircuit()).to.equal(1n);
+      expect(await r.verifierOf(CIRCUIT)).to.equal(await reg.verifier.getAddress());
+      expect(await r.verifierOf(1)).to.equal(ethers.ZeroAddress);
+      expect(await r.activeCircuit()).to.equal(BigInt(CIRCUIT));
       expect(await r.graceSeconds()).to.equal(BigInt(GRACE_SECONDS));
-      const filter = r.filters.VerifierSet(1);
+      const filter = r.filters.VerifierSet(CIRCUIT);
       const logs = await r.queryFilter(filter);
       expect(logs.length).to.equal(1);
       expect(logs[0].args.vkeyHash).to.equal(VKEY_HASH);
@@ -1167,18 +1361,18 @@ describe("KanonRevocationRegistry", function () {
       const r = reg.revocations;
       const v = await deployMockVerifier();
       for (const caller of [reg.roles.admin, reg.roles.governance, f.issuerAdmin]) {
-        await expect(r.connect(caller).setVerifier(2, await v.getAddress()))
+        await expect(r.connect(caller).setVerifier(3, await v.getAddress()))
           .to.be.revertedWithCustomError(r, "AccessControlUnauthorizedAccount")
           .withArgs(caller.address, await r.CONFIG_ROLE());
       }
       const cfg = r.connect(reg.roles.config);
-      await expect(cfg.setVerifier(2, ethers.ZeroAddress)).to.be.revertedWithCustomError(r, "ZeroAddress");
-      await expect(cfg.setVerifier(1, await v.getAddress())).to.be.revertedWithCustomError(r, "VerifierAlreadySet").withArgs(1);
-      await cfg.setVerifier(2, await v.getAddress());
-      await expect(cfg.setVerifier(2, await reg.verifier.getAddress()))
+      await expect(cfg.setVerifier(3, ethers.ZeroAddress)).to.be.revertedWithCustomError(r, "ZeroAddress");
+      await expect(cfg.setVerifier(CIRCUIT, await v.getAddress())).to.be.revertedWithCustomError(r, "VerifierAlreadySet").withArgs(CIRCUIT);
+      await cfg.setVerifier(3, await v.getAddress());
+      await expect(cfg.setVerifier(3, await reg.verifier.getAddress()))
         .to.be.revertedWithCustomError(r, "VerifierAlreadySet")
-        .withArgs(2);
-      expect(await r.verifierOf(2)).to.equal(await v.getAddress());
+        .withArgs(3);
+      expect(await r.verifierOf(3)).to.equal(await v.getAddress());
     });
 
     it("refuses a dev verifier outside the dev chains, in initialize and setVerifier", async function () {
@@ -1201,18 +1395,18 @@ describe("KanonRevocationRegistry", function () {
       };
       await expect(upgrades.deployProxy(factory, [roles, ...deps, await dev.getAddress(), 60], { kind: "uups", unsafeAllow: ["missing-initializer"] }))
         .to.be.revertedWithCustomError(factory, "DevVerifierNotAllowed")
-        .withArgs(1, chainId);
+        .withArgs(CIRCUIT, chainId);
       const onProd = await upgrades.deployProxy(factory, [roles, ...deps, await prod.getAddress(), 60], {
         kind: "uups",
         unsafeAllow: ["missing-initializer"],
       });
       const asConfig = onProd.connect(reg.roles.config) as unknown as Registries["revocations"];
-      await expect(asConfig.setVerifier(2, await dev.getAddress()))
+      await expect(asConfig.setVerifier(3, await dev.getAddress()))
         .to.be.revertedWithCustomError(asConfig, "DevVerifierNotAllowed")
-        .withArgs(2, chainId);
-      expect(await asConfig.verifierOf(2)).to.equal(ethers.ZeroAddress);
-      await expect(asConfig.setActiveCircuit(2)).to.be.revertedWithCustomError(asConfig, "UnknownCircuit");
-      await asConfig.setVerifier(2, await prod.getAddress());
+        .withArgs(3, chainId);
+      expect(await asConfig.verifierOf(3)).to.equal(ethers.ZeroAddress);
+      await expect(asConfig.setActiveCircuit(3)).to.be.revertedWithCustomError(asConfig, "UnknownCircuit");
+      await asConfig.setVerifier(3, await prod.getAddress());
       await expect(reg.revocations.connect(reg.roles.config).setVerifier(7, await dev.getAddress()))
         .to.emit(reg.revocations, "VerifierSet")
         .withArgs(7, await dev.getAddress(), VKEY_HASH, true);
@@ -1220,11 +1414,11 @@ describe("KanonRevocationRegistry", function () {
 
     it("setActiveCircuit is CONFIG_ROLE and needs a verifier", async function () {
       const r = reg.revocations;
-      await expect(r.connect(reg.roles.governance).setActiveCircuit(1)).to.be.revertedWithCustomError(
+      await expect(r.connect(reg.roles.governance).setActiveCircuit(CIRCUIT)).to.be.revertedWithCustomError(
         r,
         "AccessControlUnauthorizedAccount",
       );
-      await expect(r.connect(reg.roles.config).setActiveCircuit(3)).to.be.revertedWithCustomError(r, "UnknownCircuit").withArgs(3);
+      await expect(r.connect(reg.roles.config).setActiveCircuit(1)).to.be.revertedWithCustomError(r, "UnknownCircuit").withArgs(1);
     });
 
     it("setGraceSeconds is CONFIG_ROLE and 0..600", async function () {
@@ -1245,8 +1439,8 @@ describe("KanonRevocationRegistry", function () {
       await insert([randomLeaf()]);
       await r.connect(reg.roles.pauser).pause();
       await r.connect(reg.roles.config).setGraceSeconds(30);
-      await r.connect(reg.roles.config).setVerifier(2, await (await deployMockVerifier()).getAddress());
-      await r.connect(reg.roles.config).setActiveCircuit(2);
+      await r.connect(reg.roles.config).setVerifier(3, await (await deployMockVerifier()).getAddress());
+      await r.connect(reg.roles.config).setActiveCircuit(3);
       expect(await acceptable(await root())).to.equal(true);
       await r.chunk(f.issuerOrg, f.credDefId, 0);
     });
@@ -1259,12 +1453,12 @@ describe("KanonRevocationRegistry", function () {
       await expect(r.nodeAt(f.issuerOrg, f.credDefId, DEPTH + 1, 0)).to.be.revertedWithCustomError(r, "InvalidLevel").withArgs(DEPTH + 1);
       expect(await r.nodeAt(f.issuerOrg, f.credDefId, DEPTH, 0)).to.equal(tree.root());
       expect(await r.nodeAt(f.issuerOrg, f.credDefId, DEPTH, 1)).to.equal(tree.zeros[DEPTH]);
-      expect(await r.nodeAt(f.issuerOrg, f.credDefId, 0, 1)).to.equal(tree.leaf(1));
+      expect(await r.nodeAt(f.issuerOrg, f.credDefId, 0, 1)).to.equal(tree.node(0, 1));
       expect(await r.nodeAt(f.issuerOrg, f.credDefId, 1, 0)).to.equal(tree.node(1, 0));
       await expect(r.chunk(f.issuerOrg, f.credDefId, 2 ** 16))
         .to.be.revertedWithCustomError(r, "IndexOutOfRange")
         .withArgs(2 ** 16, 2 ** 16);
-      expect(await r.leafAt(f.issuerOrg, f.credDefId, 2 ** 32 - 1)).to.equal(0n);
+      expect([...(await r.entryAt(f.issuerOrg, f.credDefId, 2 ** 32 - 1))]).to.deep.equal([0n, 0n, 0n]);
     });
   });
 
@@ -1285,11 +1479,13 @@ describe("KanonRevocationRegistry", function () {
       expect(worst.gasUsed).to.be.lessThan(GAS_BUDGET);
       expect(await root(f.otherCredDefId)).to.equal(spread.root());
 
-      const dense = await revoke(Array.from({ length: MAX_REVOKE }, (_, i) => i * 7));
+      const dense = await revoke(Array.from({ length: MAX_REVOKE }, (_, i) => i * 4));
       expect(dense.gasUsed).to.be.lessThan(GAS_BUDGET);
       expect(await root()).to.equal(tree.root());
       if (process.env.KANON_GAS_LOG) {
         console.log(`      insert ${MAX_INSERT}: ${big.gasUsed}, revoke ${MAX_REVOKE} spread: ${worst.gasUsed}, dense: ${dense.gasUsed}`);
+        const call = await reg.revocations.chunk.estimateGas(f.issuerOrg, f.credDefId, 0);
+        console.log(`      chunk 0: ${call}`);
       }
     });
   });
@@ -1303,8 +1499,35 @@ describe("KanonRevocationRegistry", function () {
       expect(await root()).to.equal(tree.root());
     });
 
+    it("never reads the undated registry's storage, so an upgraded old proxy refuses every write and check", async function () {
+      const old = await upgrades.deployProxy(
+        await ethers.getContractFactory("KanonDidRegistry"),
+        [
+          {
+            admin: reg.roles.admin.address,
+            upgrader: reg.roles.upgrader.address,
+            config: reg.roles.config.address,
+            governance: reg.roles.governance.address,
+            pauser: reg.roles.pauser.address,
+          },
+          await reg.orgs.getAddress(),
+        ],
+        { kind: "uups" },
+      );
+      const dated = await ethers.getContractFactory("KanonRevocationRegistry");
+      const implementation = await (await ethers.deployContract("KanonRevocationRegistry")).getAddress();
+      await (old.connect(reg.roles.upgrader) as unknown as Registries["revocations"]).upgradeToAndCall(implementation, "0x");
+      const r = dated.attach(await old.getAddress()) as unknown as Registries["revocations"];
+      const write = r.connect(f.issuerMember);
+      await expect(write.insertLeaves(f.issuerOrg, f.credDefId, [randomLeaf()])).to.be.reverted;
+      await expect(write.revoke(f.issuerOrg, f.credDefId, [0])).to.be.reverted;
+      const p: Proof = { proof: Array(8).fill(0n), root: 0n, nonce: 0n, revealDigest: 0n, presentationTag: 0n, tagSalt: 0n };
+      await expect(r.verifyNonRevocation(f.issuerOrg, f.credDefId, p)).to.be.reverted;
+      await expect(r.verifyNonRevocationAt(f.issuerOrg, f.credDefId, 1, p)).to.be.reverted;
+    });
+
     it("uses the ERC-7201 slot with the documented layout", async function () {
-      expect(STORAGE).to.equal("0x6cd4abae97d6eb822b7d24578134fd25713d714d603cbd5d230e2c8f5383bc00");
+      expect(STORAGE).to.equal("0xab7a48ed124c9da8dfbea957fdbc2e2cac6832e65d2f4a2682c27886efe61e00");
       const r = reg.revocations;
       expect(await storageAt(r, STORAGE)).to.equal(addressWord(await reg.orgs.getAddress()));
       expect(await storageAt(r, slotOffset(STORAGE, 1))).to.equal(addressWord(await reg.dids.getAddress()));
@@ -1312,7 +1535,7 @@ describe("KanonRevocationRegistry", function () {
       const packed = BigInt(await storageAt(r, slotOffset(STORAGE, 3)));
       expect(packed & ((1n << 160n) - 1n)).to.equal(BigInt(await reg.hasher.getAddress()));
       expect((packed >> 160n) & ((1n << 64n) - 1n)).to.equal(BigInt(GRACE_SECONDS));
-      expect(packed >> 224n).to.equal(1n);
+      expect(packed >> 224n).to.equal(BigInt(CIRCUIT));
       expect(BigInt(await storageAt(r, slotOffset(STORAGE, 5 + DEPTH)))).to.equal(BigInt(vectors.zeroRoot));
       await insert([randomLeaf()]);
       await setNextIndex(f.credDefId, 5);
