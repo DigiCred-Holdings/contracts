@@ -4,7 +4,8 @@ import { join } from "path";
 import { AbiCoder, getAddress, id, keccak256, Log, toBeHex, TransactionReceipt, ZeroAddress, ZeroHash } from "ethers";
 import { DEFAULT_GRACE_SECONDS } from "./deploy";
 import { KanonRevocationRegistry } from "../../typechain-types";
-import { chainKind, requireVerifierAllowed } from "./lib";
+import { DEV_CHAIN_IDS, chainKind, requireVerifierAllowed, requiresDeployAllowlist } from "./lib";
+import { DEV_VKEY_HASH, VERIFIER_FQN, trackedCircuit, verifierBuild, verifierKeyMismatches } from "./verifier-key";
 
 // Pre-vote check for a registerVdr proposal. registerVdr itself can't tell who controls a stack, because a hostile
 // contract can answer hasRole however it likes, so Kanon members run this against the proposed info address first.
@@ -40,7 +41,6 @@ const GOVERNOR_FQN = "contracts/v2/governance/KanonGovernor.sol:KanonGovernor";
 const MEMBERSHIP_FQN = "contracts/v2/governance/KanonMembership.sol:KanonMembership";
 const TIMELOCK_FQN = "contracts/v2/governance/KanonTimelockV2.sol:KanonTimelockV2";
 const HASHER_FQN = "poseidon-solidity/PoseidonT4.sol:PoseidonT4";
-const VERIFIER_FQN = "contracts/v2/verifiers/KanonNrVerifierV2.sol:KanonNrVerifierV2";
 const MIN_MEMBERS = 3n;
 const TIMELOCK_ROLES = {
   DEFAULT_ADMIN: ZeroHash,
@@ -82,6 +82,8 @@ export interface VetParams {
   pauser: string;
   resolver: string;
   policy?: GovernancePolicy;
+  /** see pagedLogs */
+  fromBlock?: number;
 }
 
 export interface Governance {
@@ -140,34 +142,46 @@ export async function runsBuild(address: string, fqn: string, buildInfoDir?: str
 }
 
 // A deployed library starts with PUSH20 <its own address> as a call guard, which the build leaves as zeros.
-async function runsLibraryBuild(address: string, fqn: string): Promise<boolean> {
+export async function runsLibraryBuild(address: string, fqn: string): Promise<boolean> {
   const expected = await expectedRuntime(fqn);
   const onChain = await ethers.provider.getCode(address);
   const guard = [{ start: 1, length: 20 }];
   return onChain !== "0x" && mask(onChain, guard) === mask(expected.code, guard);
 }
 
-function stockProxyRuntime(): string {
+export function stockProxyRuntime(): string {
   const artifact = JSON.parse(readFileSync(require.resolve(STOCK_PROXY_ARTIFACT), "utf8")) as { deployedBytecode: string };
   return artifact.deployedBytecode.toLowerCase();
 }
 
-export async function pagedLogs(address: string, topics: (string | string[] | null)[]): Promise<Log[]> {
+/**
+ * `fromBlock` may skip the blocks before the vetted contracts were created. A later block hides their constructor
+ * events, and every vetted contract must show its constructor in the window (vetProxy, createdInWindow), so a wrong
+ * value fails the check instead of passing it.
+ */
+export async function pagedLogs(address: string, topics: (string | string[] | null)[], fromBlock = 0): Promise<Log[]> {
   const out: Log[] = [];
   const latest = await ethers.provider.getBlockNumber();
-  for (let from = 0; from <= latest; from += LOG_PAGE) {
+  for (let from = fromBlock; from <= latest; from += LOG_PAGE) {
     out.push(...(await ethers.provider.getLogs({ address, fromBlock: from, toBlock: Math.min(from + LOG_PAGE - 1, latest), topics })));
   }
   return out;
 }
 
-export async function roleHolders(target: string): Promise<Map<string, Set<string>>> {
+/** KANON_VET_FROM_BLOCK, the first block of the deploy being checked (`firstBlock` in its deployment file). */
+export function vetFromBlock(): number {
+  const raw = process.env.KANON_VET_FROM_BLOCK || "0";
+  if (!/^(0|[1-9][0-9]*)$/.test(raw)) throw new Error(`KANON_VET_FROM_BLOCK must be a block number, got ${JSON.stringify(raw)}`);
+  return Number(raw);
+}
+
+export async function roleHolders(target: string, fromBlock = 0): Promise<Map<string, Set<string>>> {
   const iface = new ethers.Interface([
     "event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender)",
     "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)",
   ]);
   const holders = new Map<string, Set<string>>();
-  const logs = await pagedLogs(target, [[iface.getEvent("RoleGranted")!.topicHash, iface.getEvent("RoleRevoked")!.topicHash]]);
+  const logs = await pagedLogs(target, [[iface.getEvent("RoleGranted")!.topicHash, iface.getEvent("RoleRevoked")!.topicHash]], fromBlock);
   for (const log of logs) {
     const parsed = iface.parseLog(log)!;
     const role = parsed.args.role as string;
@@ -188,6 +202,44 @@ function fromConstructor(receipt: TransactionReceipt | null, address: string): b
   return receipt?.contractAddress != null && getAddress(receipt.contractAddress) === getAddress(address);
 }
 
+async function firstLog(address: string, fromBlock: number): Promise<Log | null> {
+  const latest = await ethers.provider.getBlockNumber();
+  for (let from = fromBlock; from <= latest; from += LOG_PAGE) {
+    const logs = await ethers.provider.getLogs({ address, fromBlock: from, toBlock: Math.min(from + LOG_PAGE - 1, latest) });
+    if (logs.length > 0) return logs[0];
+  }
+  return null;
+}
+
+/**
+ * A timelock, Governor or membership is no proxy, so vetProxy's constructor rule does not cover it. Each emits events
+ * in its constructor, so its first event at or after `fromBlock` must come from that constructor. Otherwise it was
+ * created earlier, and its earlier events (an admin grant, a mint, a scheduled call) are outside what the check reads.
+ */
+export async function createdInWindow(label: string, address: string, fromBlock: number): Promise<string[]> {
+  if (fromBlock === 0) return [];
+  const first = await firstLog(address, fromBlock);
+  const where = `so it was created before block ${fromBlock} and its earlier events are not checked. Check from block 0`;
+  if (first === null) return [`${label} ${address}: no event since block ${fromBlock}, ${where}`];
+  if (fromConstructor(await ethers.provider.getTransactionReceipt(first.transactionHash), address)) return [];
+  return [`${label} ${address}: its first event since block ${fromBlock} is not from its constructor (tx ${first.transactionHash}), ${where}`];
+}
+
+/** Only the timelock itself holds DEFAULT_ADMIN, so a role change after its constructor sent by anyone else means another admin. */
+async function foreignTimelockRoleChanges(label: string, timelock: string, fromBlock: number): Promise<string[]> {
+  const problems: string[] = [];
+  const topics = [ROLE_EVENTS.getEvent("RoleGranted")!.topicHash, ROLE_EVENTS.getEvent("RoleRevoked")!.topicHash];
+  for (const log of await pagedLogs(timelock, [topics], fromBlock)) {
+    const parsed = ROLE_EVENTS.parseLog(log)!;
+    const sender = getAddress(parsed.args.sender as string);
+    if (sender === getAddress(timelock)) continue;
+    if (fromConstructor(await ethers.provider.getTransactionReceipt(log.transactionHash), timelock)) continue;
+    const what = parsed.name === "RoleGranted" ? "granted" : "revoked";
+    problems.push(`${label} ${timelock}: ${sender} ${what} role ${parsed.args.role as string} for ${parsed.args.account as string} in tx ${log.transactionHash}, not the timelock itself`);
+  }
+  return problems;
+}
+
 /** True when the receipt carries a CallExecuted of `timelock` whose target is `target`. */
 export function executedBy(receipt: TransactionReceipt | null, timelock: string, target: string): boolean {
   return (receipt?.logs ?? []).some(
@@ -202,17 +254,19 @@ export function executedBy(receipt: TransactionReceipt | null, timelock: string,
 export interface KanonEntry {
   timelock: string;
   governors: Set<string>;
+  /** where log reads start, see pagedLogs */
+  fromBlock: number;
 }
 
-export async function kanonEntry(kanonTimelock: string): Promise<KanonEntry> {
+export async function kanonEntry(kanonTimelock: string, fromBlock = 0): Promise<KanonEntry> {
   const timelock = getAddress(kanonTimelock);
   const governors = new Set<string>();
-  for (const holder of (await roleHolders(timelock)).get(TIMELOCK_ROLES.PROPOSER) ?? new Set<string>()) {
+  for (const holder of (await roleHolders(timelock, fromBlock)).get(TIMELOCK_ROLES.PROPOSER) ?? new Set<string>()) {
     if (!(await runsBuild(holder, GOVERNOR_FQN))) continue;
     const bound = await (await ethers.getContractAt("KanonGovernor", holder)).timelock().catch(() => ZeroAddress);
     if (getAddress(bound) === timelock) governors.add(holder);
   }
-  return { timelock, governors };
+  return { timelock, governors, fromBlock };
 }
 
 const ENTRY_CALLS = new ethers.Interface([
@@ -255,7 +309,7 @@ export async function vetRoleHistory(
   const problems: string[] = [];
   const events: { granted: boolean; role: string; account: string; ctor: boolean; kanon: boolean }[] = [];
   const topics = [ROLE_EVENTS.getEvent("RoleGranted")!.topicHash, ROLE_EVENTS.getEvent("RoleRevoked")!.topicHash];
-  for (const log of await pagedLogs(address, [topics])) {
+  for (const log of await pagedLogs(address, [topics], entry.fromBlock)) {
     const parsed = ROLE_EVENTS.parseLog(log)!;
     const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
     const event = {
@@ -322,7 +376,7 @@ export async function vetProxy(label: string, address: string, fqn: string, entr
 
   const proxy = getAddress(address);
   const upgrades: string[] = [];
-  const logs = await pagedLogs(address, [UPGRADED]);
+  const logs = await pagedLogs(address, [UPGRADED], entry.fromBlock);
   const named = logs.map((l) => getAddress(ethers.dataSlice(l.topics[1], 12)));
   for (const [i, log] of logs.entries()) {
     const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
@@ -358,11 +412,11 @@ const PROPOSAL_QUEUED = id("ProposalQueued(uint256,uint256)");
  * The timelock operation id the Governor schedules for each proposal it ever created, as GovernorTimelockControl
  * computes it: hashOperationBatch with no predecessor and salt bytes20(governor) ^ descriptionHash.
  */
-async function proposalOperations(governor: string): Promise<Map<bigint, string>> {
+async function proposalOperations(governor: string, fromBlock: number): Promise<Map<bigint, string>> {
   const iface = (await ethers.getContractAt("KanonGovernor", governor)).interface;
   const ids = new Map<bigint, string>();
   const salt = (descriptionHash: string): string => toBeHex((BigInt(getAddress(governor)) << 96n) ^ BigInt(descriptionHash), 32);
-  for (const log of await pagedLogs(governor, [iface.getEvent("ProposalCreated").topicHash])) {
+  for (const log of await pagedLogs(governor, [iface.getEvent("ProposalCreated").topicHash], fromBlock)) {
     const { proposalId, targets, values, calldatas, description } = iface.parseLog(log)!.args.toObject();
     const encoded = AbiCoder.defaultAbiCoder().encode(
       ["address[]", "uint256[]", "bytes[]", "bytes32", "bytes32"],
@@ -378,12 +432,12 @@ async function proposalOperations(governor: string): Promise<Map<bigint, string>
  * One scheduled any other way (by a bootstrap PROPOSER that was revoked later, even in the same tx as a public
  * Governor queue) survives the role cleanup and anyone can execute it when it is ready.
  */
-export async function strayOperations(timelock: string, governor: string, label: string): Promise<string[]> {
+export async function strayOperations(timelock: string, governor: string, label: string, fromBlock = 0): Promise<string[]> {
   const problems: string[] = [];
   const contract = await ethers.getContractAt("KanonTimelockV2", timelock);
-  const operations = await proposalOperations(governor);
+  const operations = await proposalOperations(governor, fromBlock);
   const seen = new Set<string>();
-  for (const log of await pagedLogs(timelock, [TIMELOCK_EVENTS.getEvent("CallScheduled")!.topicHash])) {
+  for (const log of await pagedLogs(timelock, [TIMELOCK_EVENTS.getEvent("CallScheduled")!.topicHash], fromBlock)) {
     const parsed = TIMELOCK_EVENTS.parseLog(log)!;
     const opId = parsed.args.id as string;
     if (seen.has(opId)) continue;
@@ -417,7 +471,7 @@ export async function vetVdr(p: VetParams): Promise<VdrReport> {
   const info = await ethers.getContractAt("KanonVdrInfo", p.info);
   const regs = await info.registries();
   const governance = await info.governance();
-  const entry = await kanonEntry(p.kanonTimelock);
+  const entry = await kanonEntry(p.kanonTimelock, p.fromBlock);
   const want: Record<RoleName, string> = {
     DEFAULT_ADMIN: getAddress(p.kanonTimelock),
     UPGRADER: getAddress(p.kanonTimelock),
@@ -443,7 +497,7 @@ export async function vetVdr(p: VetParams): Promise<VdrReport> {
     const impl = await implementationOf(address);
     if (impl === null || !(await runsBuild(impl, fqn))) audited = false;
     if ((await ethers.provider.getCode(address)) === "0x") continue;
-    const holders = await roleHolders(address);
+    const holders = await roleHolders(address, entry.fromBlock);
     for (const role of ROLE_NAMES) {
       const got = [...(holders.get(ROLE_IDS[role]) ?? new Set<string>())];
       if (got.length !== 1 || got[0] !== want[role]) {
@@ -463,8 +517,8 @@ export async function vetVdr(p: VetParams): Promise<VdrReport> {
       problems.push(`revocationRegistry ${regs.revocationRegistry}: graceSeconds() is ${grace}, policy allows at most ${policy.maxGraceSeconds}`);
     }
   }
-  problems.push(...(await vetVerifier(regs.revocationRegistry)));
-  problems.push(...(await vetGovernance(governance, "vdr", policy)));
+  problems.push(...(await vetVerifier(regs.revocationRegistry, entry.fromBlock)));
+  problems.push(...(await vetGovernance(governance, "vdr", policy, entry.fromBlock)));
   const name = await info.vdrName().catch(() => "");
   const g = { governor: governance.governor, timelock: governance.timelock, membership: governance.membership };
   problems.push(...(await vetOverlap(p.resolver, name, p.info, { ...targets, ...g })));
@@ -493,7 +547,7 @@ async function vetFresh(targets: Record<keyof typeof CONTRACTS, string>, entry: 
   const problems: string[] = [];
   for (const [label, address] of Object.entries(targets)) {
     const seen = new Set<string>();
-    for (const log of await pagedLogs(address, [])) {
+    for (const log of await pagedLogs(address, [], entry.fromBlock)) {
       if (seen.has(log.transactionHash)) continue;
       seen.add(log.transactionHash);
       const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
@@ -505,7 +559,7 @@ async function vetFresh(targets: Record<keyof typeof CONTRACTS, string>, entry: 
   }
 
   const orgs = await ethers.getContractAt("KanonOrgRegistry", targets.orgRegistry);
-  const registered = await pagedLogs(targets.orgRegistry, [orgs.interface.getEvent("OrgRegistered").topicHash]);
+  const registered = await pagedLogs(targets.orgRegistry, [orgs.interface.getEvent("OrgRegistered").topicHash], entry.fromBlock);
   if (registered.length !== 1) problems.push(`orgRegistry ${targets.orgRegistry}: ${registered.length} orgs registered, expected only the governance org`);
   const admin = getAddress((await orgs.getOrg(await orgs.governanceOrgId())).admin);
   if (admin !== getAddress(vdrTimelock)) {
@@ -516,13 +570,13 @@ async function vetFresh(targets: Record<keyof typeof CONTRACTS, string>, entry: 
   }
 
   const revocations = targets.revocationRegistry;
-  for (const log of await pagedLogs(revocations, [FRESH_EVENTS.getEvent("VerifierSet")!.topicHash])) {
+  for (const log of await pagedLogs(revocations, [FRESH_EVENTS.getEvent("VerifierSet")!.topicHash], entry.fromBlock)) {
     const receipt = await ethers.provider.getTransactionReceipt(log.transactionHash);
     if (fromConstructor(receipt, revocations)) continue;
     const circuit = FRESH_EVENTS.parseLog(log)!.args.circuit as bigint;
     problems.push(`revocationRegistry ${revocations}: verifier for circuit ${circuit} set after the proxy constructor in tx ${log.transactionHash}`);
   }
-  for (const log of await pagedLogs(revocations, [FRESH_EVENTS.getEvent("ActiveCircuitSet")!.topicHash])) {
+  for (const log of await pagedLogs(revocations, [FRESH_EVENTS.getEvent("ActiveCircuitSet")!.topicHash], entry.fromBlock)) {
     if (fromConstructor(await ethers.provider.getTransactionReceipt(log.transactionHash), revocations)) continue;
     problems.push(`revocationRegistry ${revocations}: active circuit changed after the proxy constructor in tx ${log.transactionHash}`);
   }
@@ -565,11 +619,6 @@ async function vetDependencies(regs: Registries): Promise<string[]> {
   return problems;
 }
 
-function trackedVkeyHash(): string {
-  const manifest = JSON.parse(readFileSync(join(__dirname, "..", "..", "circom", "v2", "manifest.json"), "utf8")) as { vkeyHash: string };
-  return manifest.vkeyHash.toLowerCase();
-}
-
 const CIRCUIT_EVENTS = new ethers.Interface([
   "event VerifierSet(uint32 indexed circuit, address verifier, bytes32 vkeyHash, bool isDev)",
   "event RevocationRegistryCreated(bytes32 indexed credDefKey, bytes16 indexed issuerOrgId, bytes16 indexed credDefId, uint32 circuit)",
@@ -579,12 +628,12 @@ const CIRCUIT_EVENTS = new ethers.Interface([
  * A revocation registry keeps the circuit it was created with, so every circuit that has a verifier or a registry is
  * vetted, not only the active one.
  */
-async function vetVerifier(revocationRegistry: string): Promise<string[]> {
+async function vetVerifier(revocationRegistry: string, fromBlock: number): Promise<string[]> {
   const revocations = await ethers.getContractAt("KanonRevocationRegistry", revocationRegistry);
   const active = await revocations.activeCircuit().catch(() => 0n);
   const circuits = new Set<bigint>([BigInt(active)]);
   const topics = [CIRCUIT_EVENTS.getEvent("VerifierSet")!.topicHash, CIRCUIT_EVENTS.getEvent("RevocationRegistryCreated")!.topicHash];
-  for (const log of await pagedLogs(revocationRegistry, [topics])) {
+  for (const log of await pagedLogs(revocationRegistry, [topics], fromBlock)) {
     circuits.add(BigInt(CIRCUIT_EVENTS.parseLog(log)!.args.circuit as bigint));
   }
   const problems: string[] = [];
@@ -592,7 +641,10 @@ async function vetVerifier(revocationRegistry: string): Promise<string[]> {
   return problems;
 }
 
-/** IS_DEV is self-reported, so the verifier must also be the audited build of the tracked verification key. */
+/**
+ * IS_DEV and VKEY_HASH are self-reported labels, so the verifier must also be the audited build, and that build's key
+ * points must be the vkey.json whose keccak256 is VKEY_HASH. Members compare VKEY_HASH with the trusted setup transcript.
+ */
 async function vetCircuitVerifier(revocations: KanonRevocationRegistry, circuit: bigint, active: boolean): Promise<string[]> {
   const verifierAddress = await revocations.verifierOf(circuit).catch(() => ZeroAddress);
   if (verifierAddress === ZeroAddress) return [`revocationRegistry: no verifier for the ${active ? "active " : ""}circuit ${circuit}`];
@@ -600,13 +652,18 @@ async function vetCircuitVerifier(revocations: KanonRevocationRegistry, circuit:
     return [`revocationRegistry: verifier ${verifierAddress} for circuit ${circuit} is not the audited ${VERIFIER_FQN} build`];
   }
   const verifier = await ethers.getContractAt("IKanonNrVerifier", verifierAddress);
-  const problems: string[] = [];
+  const tracked = trackedCircuit();
+  const problems = verifierKeyMismatches(await verifierBuild(), tracked).map((p) => `revocationRegistry: ${p}`);
   const vkeyHash = (await verifier.VKEY_HASH()).toLowerCase();
-  if (vkeyHash !== trackedVkeyHash()) {
-    problems.push(`revocationRegistry: verifier VKEY_HASH ${vkeyHash} is not the circom/v2/manifest.json ${trackedVkeyHash()}`);
+  if (vkeyHash !== tracked.vkeyHash) {
+    problems.push(`revocationRegistry: verifier VKEY_HASH ${vkeyHash} is not the circom/v2/manifest.json ${tracked.vkeyHash}`);
+  }
+  const chainId = (await ethers.provider.getNetwork()).chainId;
+  if (vkeyHash === DEV_VKEY_HASH && !DEV_CHAIN_IDS.includes(chainId)) {
+    problems.push(`revocationRegistry: verifier ${verifierAddress} verifies with the dev setup key, refused on chain ${chainId}`);
   }
   try {
-    requireVerifierAllowed(await verifier.IS_DEV(), (await ethers.provider.getNetwork()).chainId);
+    requireVerifierAllowed(await verifier.IS_DEV(), chainId);
   } catch (err) {
     problems.push(`revocationRegistry: ${(err as Error).message}`);
   }
@@ -614,7 +671,7 @@ async function vetCircuitVerifier(revocations: KanonRevocationRegistry, circuit:
 }
 
 /** Vets a Governor, timelock and membership triple. `prefix` is "vdr" or "kanon" and starts every message. */
-export async function vetGovernance(g: Governance, prefix: string, policy: GovernancePolicy): Promise<string[]> {
+export async function vetGovernance(g: Governance, prefix: string, policy: GovernancePolicy, fromBlock = 0): Promise<string[]> {
   const problems: string[] = [];
   const timelock = getAddress(g.timelock);
   const want: Record<keyof typeof TIMELOCK_ROLES, string[]> = {
@@ -623,8 +680,14 @@ export async function vetGovernance(g: Governance, prefix: string, policy: Gover
     EXECUTOR: [ZeroAddress],
     CANCELLER: [],
   };
+  problems.push(
+    ...(await createdInWindow(`${prefix}Timelock`, timelock, fromBlock)),
+    ...(await createdInWindow(`${prefix}Governor`, g.governor, fromBlock)),
+    ...(await createdInWindow(`${prefix}Membership`, g.membership, fromBlock)),
+  );
   if (await runsBuild(timelock, TIMELOCK_FQN)) {
-    const holders = await roleHolders(timelock);
+    problems.push(...(await foreignTimelockRoleChanges(`${prefix}Timelock`, timelock, fromBlock)));
+    const holders = await roleHolders(timelock, fromBlock);
     for (const [role, roleId] of Object.entries(TIMELOCK_ROLES) as [keyof typeof TIMELOCK_ROLES, string][]) {
       const got = [...(holders.get(roleId) ?? new Set<string>())].sort();
       if (got.join() !== want[role].join()) {
@@ -637,7 +700,7 @@ export async function vetGovernance(g: Governance, prefix: string, policy: Gover
         `${prefix}Timelock ${timelock}: getMinDelay() is ${minDelay}, policy allows ${policy.minTimelockDelay} to ${policy.maxTimelockDelay}`,
       );
     }
-    problems.push(...(await strayOperations(timelock, g.governor, `${prefix}Timelock`)));
+    problems.push(...(await strayOperations(timelock, g.governor, `${prefix}Timelock`, fromBlock)));
   } else {
     problems.push(`${prefix}Timelock ${timelock}: not the audited ${TIMELOCK_FQN} build`);
   }
@@ -692,10 +755,10 @@ async function vetMembership(address: string, timelock: string, prefix: string):
 }
 
 /** Current members, rebuilt from Transfer events, for members to compare with the list they expect. */
-export async function membersOf(membership: string): Promise<string[]> {
+export async function membersOf(membership: string, fromBlock = 0): Promise<string[]> {
   const transfer = id("Transfer(address,address,uint256)");
   const holders = new Map<bigint, string>();
-  for (const log of await pagedLogs(membership, [transfer])) {
+  for (const log of await pagedLogs(membership, [transfer], fromBlock)) {
     const to = getAddress(ethers.dataSlice(log.topics[2], 12));
     const tokenId = BigInt(log.topics[3]);
     if (to === ZeroAddress) holders.delete(tokenId);
@@ -704,12 +767,12 @@ export async function membersOf(membership: string): Promise<string[]> {
   return [...holders.values()];
 }
 
-export async function describeGovernance(g: Governance, prefix: string): Promise<string[]> {
+export async function describeGovernance(g: Governance, prefix: string, fromBlock = 0): Promise<string[]> {
   const governor = await ethers.getContractAt("KanonGovernor", g.governor);
   const timelock = await ethers.getContractAt("KanonTimelockV2", g.timelock);
   const read = async <T>(f: () => Promise<T>): Promise<string> => f().then(String, () => "unreadable");
   return [
-    `${prefix} members: ${(await membersOf(g.membership)).join(", ")}`,
+    `${prefix} members: ${(await membersOf(g.membership, fromBlock)).join(", ")}`,
     `${prefix} votingDelay ${await read(() => governor.votingDelay())} blocks, votingPeriod ${await read(() => governor.votingPeriod())} blocks, ` +
       `quorum ${await read(() => governor["quorumNumerator()"]())} percent, proposalThreshold ${await read(() => governor.proposalThreshold())}, ` +
       `timelock delay ${await read(() => timelock.getMinDelay())} s`,
@@ -730,6 +793,19 @@ export async function describeVdr(info: string): Promise<string[]> {
     () => "unreadable",
   );
   return [`vdr revocation graceSeconds ${grace} s`, `vdr governance org DID ${governanceDid}`];
+}
+
+export async function describeVerifier(info: string): Promise<string> {
+  const regs = await (await ethers.getContractAt("KanonVdrInfo", info)).registries();
+  const revocations = await ethers.getContractAt("KanonRevocationRegistry", regs.revocationRegistry);
+  const verifier = await revocations
+    .verifierOf(await revocations.activeCircuit())
+    .then(async (address) => {
+      const v = await ethers.getContractAt("IKanonNrVerifier", address);
+      return `${address} VKEY_HASH ${await v.VKEY_HASH()} IS_DEV ${await v.IS_DEV()}`;
+    })
+    .catch(() => "unreadable");
+  return `vdr verifier ${verifier}, compare VKEY_HASH with the published trusted setup transcript`;
 }
 
 /** SC-010: no address of the proposed stack may already belong to another registered VDR. */
@@ -772,17 +848,25 @@ async function main(): Promise<void> {
     kanonTimelock: process.env.KANON_VET_KANON_TIMELOCK ?? "",
     pauser: process.env.KANON_VET_PAUSER ?? "",
     resolver: process.env.KANON_VET_RESOLVER ?? "",
+    fromBlock: vetFromBlock(),
   };
   if (!params.info || !params.kanonTimelock || !params.pauser || !params.resolver) {
     throw new Error("set KANON_VET_INFO, KANON_VET_KANON_TIMELOCK, KANON_VET_PAUSER and KANON_VET_RESOLVER");
   }
   const { vetKanon } = await import("./verify-kanon");
   const kanonPauser = process.env.KANON_VET_KANON_PAUSER ?? params.pauser;
-  const requireAllowlist = (await chainKind()) === "real";
-  const kanon = await vetKanon({ resolver: params.resolver, kanonTimelock: params.kanonTimelock, pauser: kanonPauser, requireAllowlist });
+  const requireAllowlist = requiresDeployAllowlist(await chainKind(), (await ethers.provider.getNetwork()).chainId);
+  const kanon = await vetKanon({
+    resolver: params.resolver,
+    kanonTimelock: params.kanonTimelock,
+    pauser: kanonPauser,
+    requireAllowlist,
+    fromBlock: params.fromBlock,
+  });
   const info = await ethers.getContractAt("KanonVdrInfo", params.info);
-  for (const line of await describeGovernance(await info.governance(), "vdr")) console.log(line);
+  for (const line of await describeGovernance(await info.governance(), "vdr", params.fromBlock)) console.log(line);
   for (const line of await describeVdr(params.info)) console.log(line);
+  console.log(await describeVerifier(params.info));
   const vdr = await vetVdr(params);
   for (const line of [...kanon.upgrades, ...kanon.vdrs, ...vdr.upgrades]) console.log(line);
   if (!vdr.registered) console.log("vdr not registered yet, so the stack must also be fresh");

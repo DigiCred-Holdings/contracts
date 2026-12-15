@@ -1,0 +1,51 @@
+{
+  "network": "kanon-55056",
+  "chainId": 55056,
+  "genesisHash": "<block 0 hash of the dev box, from cast block 0 --field hash>",
+  "production": false,
+  "deployKey": "<a fresh dev deploy key>",
+  "pauser": "<the pauser Safe on 55056, from safe/deploy-safe.mjs in the genesis repo>",
+  "pauserOwners": [
+    "<pending: pauser Safe signer 1 on dev>",
+    "<pending: pauser Safe signer 2 on dev>",
+    "<pending: pauser Safe signer 3 on dev>"
+  ],
+  "pauserThreshold": "<pending: signatures the pauser Safe needs>",
+  "devVerifier": true,
+  "verifierVkeyHash": "0x5ffefe758dfc7e4cb68a6a11cd8c6b8cedb3a40afb9548f89af638fa68522dfa",
+  "kanon": {
+    "members": [
+      "<pending: Kanon member 1 on dev>",
+      "<pending: Kanon member 2 on dev>",
+      "<pending: Kanon member 3 on dev>"
+    ],
+    "votingDelay": "<pending: blocks of 2 s>",
+    "votingPeriod": "<pending: blocks of 2 s>",
+    "quorumPercent": 50,
+    "timelockDelay": "<pending: seconds>"
+  },
+  "vdrs": [
+    {
+      "name": "<pending: VDR name on dev>",
+      "governanceOrgId": "<a new lowercase uuid v4 as 0x and 32 hex digits>",
+      "governanceOrgName": "<pending: governance org name>",
+      "endpoint": "<pending: https governance endpoint>",
+      "metadataURI": "<pending: metadata URI of the VDR on dev, may be empty>",
+      "graceSeconds": "<pending: 0 to 60 seconds, docs/v2/REVOCATION.md section 12 item 1>",
+      "governanceDidKeys": [
+        "<pending: compressed secp256k1 public key the governance org DID lists>"
+      ],
+      "members": [
+        "<pending: VDR member 1 on dev>",
+        "<pending: VDR member 2 on dev>",
+        "<pending: VDR member 3 on dev>"
+      ],
+      "votingDelay": "<pending: blocks of 2 s>",
+      "votingPeriod": "<pending: blocks of 2 s>",
+      "quorumPercent": "<pending: 50 to 66>",
+      "timelockDelay": "<pending: seconds>"
+    }
+  ],
+  "removeAfterDeploy": [],
+  "keepDeployers": []
+}

@@ -1,7 +1,7 @@
 import { ethers, network } from "hardhat";
 import { mine, time } from "@nomicfoundation/hardhat-network-helpers";
 import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
-import { BytesLike, Provider, Signer, ZeroAddress, getAddress, getCreateAddress, keccak256 } from "ethers";
+import { BaseContract, BytesLike, Overrides, Provider, Signer, ZeroAddress, getAddress, getCreateAddress, keccak256 } from "ethers";
 import { KanonGovernor, KanonMembership, KanonTimelockV2 } from "../../typechain-types";
 
 // Chains where a verifier with IS_DEV() == true may be deployed. Never add 55055, the production chain.
@@ -72,61 +72,80 @@ export interface GovernanceDeployment {
   governor: KanonGovernor;
 }
 
+export const ERC1967_PROXY = "ERC1967Proxy";
+
+/** Records each contract a deploy creates, so a rerun with the same journal takes what an earlier run deployed. */
+export interface DeployJournal {
+  recorded(key: string): { address: string; nonce: number } | undefined;
+  /** The address of `key` once its tx is mined. Undefined when nothing was sent, or what was sent never got mined. */
+  settled(key: string, contract: string): Promise<string | undefined>;
+  /** `contract` is the artifact name, or ERC1967_PROXY. `at` is the address the deploy has to get. */
+  deploy(key: string, contract: string, send: (overrides: Overrides) => Promise<BaseContract>, at?: string): Promise<string>;
+}
+
+export const NO_JOURNAL: DeployJournal = {
+  recorded: () => undefined,
+  settled: async () => undefined,
+  deploy: async (key, _contract, send, at) => {
+    const contract = await send({});
+    await contract.waitForDeployment();
+    const address = await contract.getAddress();
+    if (at !== undefined && getAddress(address) !== getAddress(at)) {
+      throw new Error(`${key} deployed at ${address}, not the predicted ${at}, another tx used the deployer nonce`);
+    }
+    return address;
+  },
+};
+
 /**
  * The deployer never holds a role: the membership mints its members in its constructor and is owned by the timelock
  * from the start, and the timelock has no admin but itself, with the Governor as its only proposer. Both addresses are
  * predicted from the deployer nonce, since the membership needs the timelock and the timelock needs the Governor.
  */
-export async function deployGovernance(p: GovernanceParams): Promise<GovernanceDeployment> {
+export async function deployGovernance(
+  p: GovernanceParams,
+  journal: DeployJournal = NO_JOURNAL,
+  prefix = "governance",
+): Promise<GovernanceDeployment> {
   requireMinMembers(p.members);
   const [deployer] = await ethers.getSigners();
   const from = await deployer.getAddress();
-  const nonce = await deployer.getNonce("pending");
+  // a rerun predicts from the nonce the recorded membership used, since it already names the timelock
+  const nonce = journal.recorded(`${prefix}.membership`)?.nonce ?? (await deployer.getNonce("pending"));
   const predicted = {
     membership: getCreateAddress({ from, nonce }),
     timelock: getCreateAddress({ from, nonce: nonce + 1 }),
     governor: getCreateAddress({ from, nonce: nonce + 2 }),
   };
 
-  const membership = await ethers.deployContract("KanonMembership", [
-    `${p.name} Membership`,
-    p.symbol,
-    predicted.timelock,
-    p.members,
-  ]);
-  await membership.waitForDeployment();
-  const timelock = await ethers.deployContract("KanonTimelockV2", [
-    p.timelockDelay,
-    [predicted.governor],
-    [ZeroAddress],
-    ZeroAddress,
-  ]);
-  await timelock.waitForDeployment();
-  const governor = await ethers.deployContract("KanonGovernor", [
-    `${p.name} Governor`,
+  const membership = await journal.deploy(
+    `${prefix}.membership`,
+    "KanonMembership",
+    (o) => ethers.deployContract("KanonMembership", [`${p.name} Membership`, p.symbol, predicted.timelock, p.members], o),
     predicted.membership,
+  );
+  const timelock = await journal.deploy(
+    `${prefix}.timelock`,
+    "KanonTimelockV2",
+    (o) => ethers.deployContract("KanonTimelockV2", [p.timelockDelay, [predicted.governor], [ZeroAddress], ZeroAddress], o),
     predicted.timelock,
-    p.votingDelay,
-    p.votingPeriod,
-    p.quorumPercent,
-  ]);
-  await governor.waitForDeployment();
-
-  const got = {
-    membership: await membership.getAddress(),
-    timelock: await timelock.getAddress(),
-    governor: await governor.getAddress(),
-  };
-  for (const key of Object.keys(predicted) as (keyof typeof predicted)[]) {
-    if (getAddress(got[key]) !== getAddress(predicted[key])) {
-      throw new Error(`${key} deployed at ${got[key]}, not the predicted ${predicted[key]}, another tx used the deployer nonce`);
-    }
-  }
+  );
+  const governor = await journal.deploy(
+    `${prefix}.governor`,
+    "KanonGovernor",
+    (o) =>
+      ethers.deployContract(
+        "KanonGovernor",
+        [`${p.name} Governor`, predicted.membership, predicted.timelock, p.votingDelay, p.votingPeriod, p.quorumPercent],
+        o,
+      ),
+    predicted.governor,
+  );
 
   return {
-    membership: membership as unknown as KanonMembership,
-    timelock: timelock as unknown as KanonTimelockV2,
-    governor: governor as unknown as KanonGovernor,
+    membership: await ethers.getContractAt("KanonMembership", membership),
+    timelock: await ethers.getContractAt("KanonTimelockV2", timelock),
+    governor: await ethers.getContractAt("KanonGovernor", governor),
   };
 }
 
@@ -146,8 +165,9 @@ export async function runsV1Allowlist(allowlist: string = DEPLOY_ALLOWLIST_ADDRE
 /**
  * Fails before anything is deployed when the bootstrap signer can't hand the allowlist over afterwards. The v1
  * allowlist is handed over by its own owner after the deploy, so there the signer only has to be an allowed deployer.
+ * `handedTo` is the Kanon timelock an earlier run of the same deploy recorded, which may own it already.
  */
-export async function requireDeployAllowlistOwner(): Promise<void> {
+export async function requireDeployAllowlistOwner(handedTo?: string): Promise<void> {
   if (!(await hasDeployAllowlist())) return;
   const [deployer] = await ethers.getSigners();
   const allowlist = await ethers.getContractAt("KanonDeployAllowlist", DEPLOY_ALLOWLIST_ADDRESS);
@@ -158,7 +178,7 @@ export async function requireDeployAllowlistOwner(): Promise<void> {
     return;
   }
   const owner = getAddress(await allowlist.owner());
-  if (owner !== getAddress(await deployer.getAddress())) {
+  if (owner !== getAddress(await deployer.getAddress()) && (handedTo === undefined || owner !== getAddress(handedTo))) {
     throw new Error(`deploy allowlist ${DEPLOY_ALLOWLIST_ADDRESS} is owned by ${owner}, not the deploying signer`);
   }
 }
@@ -170,6 +190,7 @@ export async function handOverDeployAllowlist(timelock: string): Promise<DeployA
   if (!(await hasDeployAllowlist())) return "none";
   if (await runsV1Allowlist()) return "pending";
   const allowlist = await ethers.getContractAt("KanonDeployAllowlist", DEPLOY_ALLOWLIST_ADDRESS);
+  if (getAddress(await allowlist.owner()) === getAddress(timelock)) return "done";
   await (await allowlist.transferOwnership(timelock)).wait();
   const owner = getAddress(await allowlist.owner());
   if (owner !== getAddress(timelock)) throw new Error(`deploy allowlist owner is ${owner} after handover, expected ${timelock}`);
@@ -187,6 +208,11 @@ export async function chainKind(): Promise<ChainKind> {
   if (network.name === "hardhat") return "dev";
   const version = String(await ethers.provider.send("web3_clientVersion", [])).toLowerCase();
   return version.startsWith("hardhatnetwork") || version.startsWith("anvil") ? "dev" : "real";
+}
+
+/** Whether 0x...8888 must hold an allowlist. The dev chain 55056 runs Besu without the deploy-permissioning plugin. */
+export function requiresDeployAllowlist(kind: ChainKind, chainId: bigint): boolean {
+  return kind === "real" && !DEV_CHAIN_IDS.includes(chainId);
 }
 
 function sleep(ms: number): Promise<void> {

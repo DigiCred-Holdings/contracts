@@ -1,9 +1,12 @@
-import { ethers, upgrades } from "hardhat";
+import hre, { ethers, upgrades } from "hardhat";
 import { BaseContract, Signer } from "ethers";
-import { IKanonDidRegistry, IPoseidonT4, KanonDidRegistry, KanonOrgRegistry, KanonResolverRegistry, KanonVdrInfo } from "../../typechain-types";
+import { IKanonDidRegistry, IPoseidonT4, KanonResolverRegistry, KanonVdrInfo } from "../../typechain-types";
 import {
   DeployAllowlistHandover,
+  DeployJournal,
+  ERC1967_PROXY,
   GovernanceDeployment,
+  NO_JOURNAL,
   VotingParams,
   deployGovernance,
   handOverDeployAllowlist,
@@ -65,28 +68,45 @@ interface Roles {
   pauser: string;
 }
 
-async function deployUups(name: string, args: unknown[]): Promise<BaseContract> {
+/**
+ * The implementation goes out before the proxy is planned, so the planned nonce can only go to the proxy. An unmined
+ * proxy from an earlier run is settled or dropped first, since the implementation would take its nonce.
+ */
+async function deployUups(journal: DeployJournal, key: string, name: string, args: unknown[]): Promise<BaseContract> {
   const factory = await ethers.getContractFactory(name);
-  const proxy = await upgrades.deployProxy(factory, args, { kind: "uups" });
-  await proxy.waitForDeployment();
-  return proxy;
+  const done = await journal.settled(key, ERC1967_PROXY);
+  if (done !== undefined) return factory.attach(done);
+  const impl = String(await upgrades.deployImplementation(factory, { kind: "uups" }));
+  // lazy, since verify-vdr.ts imports this file
+  const { runsBuild } = await import("./verify-vdr");
+  const artifact = await hre.artifacts.readArtifact(name);
+  if (!(await runsBuild(impl, `${artifact.sourceName}:${artifact.contractName}`))) {
+    throw new Error(`the ${name} implementation ${impl} from the OpenZeppelin manifest is not this checkout's build, check .openzeppelin`);
+  }
+  const proxy = await journal.deploy(key, ERC1967_PROXY, (o) =>
+    upgrades.deployProxy(factory, args, { kind: "uups", txOverrides: o, redeployImplementation: "never" }),
+  );
+  return factory.attach(proxy);
 }
 
-export async function deployKanon(p: DeployKanonParams): Promise<KanonDeployment> {
+export async function deployKanon(p: DeployKanonParams, journal: DeployJournal = NO_JOURNAL): Promise<KanonDeployment> {
   requireMinMembers(p.members);
   const deployer = await requireDeploySigner();
   await requireDeployableChain(ethers.provider, deployer.address);
-  await requireDeployAllowlistOwner();
-  const hasher = await ethers.deployContract("PoseidonT4");
-  await hasher.waitForDeployment();
-  const gov = await deployGovernance({
-    ...p,
-    quorumPercent: p.quorumPercent ?? KANON_QUORUM_PERCENT,
-    name: "Kanon",
-    symbol: "KANON",
-  });
+  await requireDeployAllowlistOwner(journal.recorded("kanon.timelock")?.address);
+  const hasher = await journal.deploy("kanon.poseidonT4", "PoseidonT4", (o) => ethers.deployContract("PoseidonT4", [], o));
+  const gov = await deployGovernance(
+    {
+      ...p,
+      quorumPercent: p.quorumPercent ?? KANON_QUORUM_PERCENT,
+      name: "Kanon",
+      symbol: "KANON",
+    },
+    journal,
+    "kanon",
+  );
   const timelock = await gov.timelock.getAddress();
-  const resolver = (await deployUups("KanonResolverRegistry", [
+  const resolver = (await deployUups(journal, "kanon.resolver", "KanonResolverRegistry", [
     timelock,
     timelock,
     timelock,
@@ -94,17 +114,18 @@ export async function deployKanon(p: DeployKanonParams): Promise<KanonDeployment
   ])) as unknown as KanonResolverRegistry;
   // the bootstrap signer stays a deployer, so deployVdr and later creates still work after this
   const deployAllowlistHandover = await handOverDeployAllowlist(timelock);
-  const hasherAt = (await ethers.getContractAt("IPoseidonT4", await hasher.getAddress())) as unknown as IPoseidonT4;
+  const hasherAt = (await ethers.getContractAt("IPoseidonT4", hasher)) as unknown as IPoseidonT4;
   return { ...gov, resolver, hasher: hasherAt, deployAllowlistHandover };
 }
 
-export async function deployVdr(p: DeployVdrParams): Promise<VdrDeployment> {
+export async function deployVdr(p: DeployVdrParams, journal: DeployJournal = NO_JOURNAL): Promise<VdrDeployment> {
   requireMinMembers(p.members);
   const deployer = await requireDeploySigner();
   const chainId = await requireDeployableChain(ethers.provider, deployer.address);
   const verifier = await ethers.getContractAt("IKanonNrVerifier", p.verifier);
   requireVerifierAllowed(await verifier.IS_DEV(), chainId);
-  const gov = await deployGovernance({ ...p, name: `Kanon ${p.name}`, symbol: `KANON-${p.name.toUpperCase()}` });
+  const key = `vdr.${p.name}`;
+  const gov = await deployGovernance({ ...p, name: `Kanon ${p.name}`, symbol: `KANON-${p.name.toUpperCase()}` }, journal, key);
   const kanonTimelock = await p.kanon.timelock.getAddress();
   const roles: Roles = {
     admin: kanonTimelock,
@@ -114,18 +135,18 @@ export async function deployVdr(p: DeployVdrParams): Promise<VdrDeployment> {
     pauser: p.pauser,
   };
 
-  const orgRegistry = await deployUups("KanonOrgRegistry", [roles, p.governanceOrgId, p.governanceOrgName]);
+  const orgRegistry = await deployUups(journal, `${key}.orgRegistry`, "KanonOrgRegistry", [roles, p.governanceOrgId, p.governanceOrgName]);
   const orgs = await orgRegistry.getAddress();
-  const didRegistry = await deployUups("KanonDidRegistry", [roles, orgs]);
+  const didRegistry = await deployUups(journal, `${key}.didRegistry`, "KanonDidRegistry", [roles, orgs]);
   const dids = await didRegistry.getAddress();
-  const schemaRegistry = await deployUups("KanonSchemaRegistry", [roles, orgs]);
-  const credDefRegistry = await deployUups("KanonCredDefRegistry", [
+  const schemaRegistry = await deployUups(journal, `${key}.schemaRegistry`, "KanonSchemaRegistry", [roles, orgs]);
+  const credDefRegistry = await deployUups(journal, `${key}.credDefRegistry`, "KanonCredDefRegistry", [
     roles,
     orgs,
     await schemaRegistry.getAddress(),
     dids,
   ]);
-  const revocationRegistry = await deployUups("KanonRevocationRegistry", [
+  const revocationRegistry = await deployUups(journal, `${key}.revocationRegistry`, "KanonRevocationRegistry", [
     roles,
     orgs,
     dids,
@@ -136,7 +157,7 @@ export async function deployVdr(p: DeployVdrParams): Promise<VdrDeployment> {
   ]);
   const registries: VdrRegistries = { orgRegistry, didRegistry, schemaRegistry, credDefRegistry, revocationRegistry };
 
-  const info = (await deployUups("KanonVdrInfo", [
+  const info = (await deployUups(journal, `${key}.info`, "KanonVdrInfo", [
     roles,
     p.name,
     {
@@ -157,43 +178,60 @@ export async function deployVdr(p: DeployVdrParams): Promise<VdrDeployment> {
   return { ...gov, name: p.name, registries, info };
 }
 
+export interface Proposal {
+  targets: string[];
+  values: bigint[];
+  calldatas: string[];
+  description: string;
+}
+
+export async function registerVdrProposal(resolver: string, name: string, info: string, metadataURI: string): Promise<Proposal> {
+  const iface = (await ethers.getContractAt("KanonResolverRegistry", resolver)).interface;
+  return {
+    targets: [resolver],
+    values: [0n],
+    calldatas: [iface.encodeFunctionData("registerVdr", [name, info, metadataURI])],
+    description: `Register VDR ${name}`,
+  };
+}
+
 export async function registerVdrViaKanon(
   kanon: KanonDeployment,
   vdr: VdrDeployment,
   metadataURI: string,
   voters: Signer[],
 ): Promise<bigint> {
-  const calldata = kanon.resolver.interface.encodeFunctionData("registerVdr", [
-    vdr.name,
-    await vdr.info.getAddress(),
-    metadataURI,
-  ]);
-  return proposeAndExecute(
-    kanon.governor,
-    [await kanon.resolver.getAddress()],
-    [0n],
-    [calldata],
-    `Register VDR ${vdr.name}`,
-    voters,
-  );
+  const p = await registerVdrProposal(await kanon.resolver.getAddress(), vdr.name, await vdr.info.getAddress(), metadataURI);
+  return proposeAndExecute(kanon.governor, p.targets, p.values, p.calldatas, p.description, voters);
 }
 
 const DID_APPROVED = 2;
 
 /** Requirements section 16.1 step 7: one VDR proposal registers the governance org DID and approves it. */
-export async function registerGovernanceDid(vdr: VdrDeployment, doc: IKanonDidRegistry.DidDocumentStruct, voters: Signer[]): Promise<bigint> {
-  const orgs = vdr.registries.orgRegistry as unknown as KanonOrgRegistry;
-  const dids = vdr.registries.didRegistry as unknown as KanonDidRegistry;
-  const orgId = await orgs.governanceOrgId();
-  const target = await dids.getAddress();
+export async function governanceDidProposal(
+  name: string,
+  orgRegistry: string,
+  didRegistry: string,
+  doc: IKanonDidRegistry.DidDocumentStruct,
+): Promise<Proposal> {
+  const orgId = await (await ethers.getContractAt("KanonOrgRegistry", orgRegistry)).governanceOrgId();
+  const dids = await ethers.getContractAt("KanonDidRegistry", didRegistry);
   const calldatas = [dids.interface.encodeFunctionData("registerDid", [orgId, doc])];
   if (await dids.didApprovalRequired()) calldatas.push(dids.interface.encodeFunctionData("setDidStatus", [orgId, DID_APPROVED]));
-  return proposeAndExecute(
-    vdr.governor,
-    calldatas.map(() => target),
-    calldatas.map(() => 0n),
+  return {
+    targets: calldatas.map(() => didRegistry),
+    values: calldatas.map(() => 0n),
     calldatas,
-    `Register the ${vdr.name} governance org DID`,
-    voters,
+    description: `Register the ${name} governance org DID`,
+  };
+}
+
+export async function registerGovernanceDid(vdr: VdrDeployment, doc: IKanonDidRegistry.DidDocumentStruct, voters: Signer[]): Promise<bigint> {
+  const p = await governanceDidProposal(
+    vdr.name,
+    await vdr.registries.orgRegistry.getAddress(),
+    await vdr.registries.didRegistry.getAddress(),
+    doc,
   );
+  return proposeAndExecute(vdr.governor, p.targets, p.values, p.calldatas, p.description, voters);
 }

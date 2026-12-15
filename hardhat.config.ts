@@ -57,6 +57,14 @@ const config: HardhatUserConfig = {
       timeout: 120_000,
       gasPrice: 0,
     },
+    // The real dev box, through a tunnel to its node. besu-dev-local is a local test chain with the same chain id.
+    "kanon-55056": {
+      url: process.env.KANON_55056_RPC_URL || "http://127.0.0.1:18546",
+      chainId: 55056,
+      accounts: (process.env.KANON_55056_KEYS ?? "").split(",").map((k) => k.trim()).filter((k) => k !== ""),
+      timeout: 120_000,
+      gasPrice: 0,
+    },
     "besu-local": {
       url: process.env.BESU_LOCAL_RPC_URL || "http://localhost:8545",
       chainId: 1947,

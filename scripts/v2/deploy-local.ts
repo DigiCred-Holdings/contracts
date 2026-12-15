@@ -5,6 +5,7 @@ import { Signer, SigningKey, encodeBytes32String, hashMessage } from "ethers";
 import { IKanonDidRegistry } from "../../typechain-types";
 import { deployKanon, deployVdr, registerGovernanceDid, registerVdrViaKanon } from "./deploy";
 import { DEPLOY_ALLOWLIST_ADDRESS, requireDeployableChain, requireVerifierAllowed } from "./lib";
+import { realNetworkProblem } from "./network-config";
 
 const VOTING = { votingDelay: 1, votingPeriod: 5, timelockDelay: 1 };
 const VDR_QUORUM_PERCENT = 51;
@@ -27,6 +28,8 @@ async function localGovernanceDidDoc(member: Signer): Promise<IKanonDidRegistry.
 }
 
 async function main(): Promise<void> {
+  const real = realNetworkProblem(network.name, (await ethers.provider.getBlock(0))?.hash ?? "");
+  if (real !== null) throw new Error(`deploy-local.ts refuses this chain: ${real}`);
   const [deployer, memberA, memberB, memberC, pauser] = await ethers.getSigners();
   const voters = [memberA, memberB, memberC];
   const members = await Promise.all(voters.map((s) => s.getAddress()));
