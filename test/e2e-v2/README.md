@@ -52,9 +52,16 @@ The driver writes `report.json` with a pass, fail, not run or info status per sc
 | S17 | (e) archived school B still revokes, ARCHIVED counts for VER-001 |
 | S18 | holders never send a transaction |
 | S19 | sync time at 10k leaves |
+| S20 | (i) revoked Alice proves she was not revoked at the issue second and at the second before the revoke, on both verifiers |
+| S21 | (j) auto accept answers a later request for now and leaves the dated one waiting, then Bob accepts it by hand |
+| S22 | (k) the holder refuses the revoke second, a later date, a date before the issue and, by default, now. Both verifiers refuse to ask about a future date |
+| S23 | (l) Alice shares her revoked credential anyway, both verifiers give verified=false with `kanon_revoked` |
+| S24 | (m) a dated value replayed for another date or for now fails on both verifiers, and passes for its own date |
 
 How the attacks are staged:
 
 - Stale root: Alice's RPC path on the `8663` proxy is pinned to the block before the revoke, so her wallet proves against the old root with the new nonce.
 - Thread 10: Alice's agent wraps its holder service. It relays the verifier's request to Bob's wallet (a direct format service call, which is the relay in REVOCATION.md section 8), then sends its own CL proof with Bob's `kanon_nonrev` over DIDComm.
+- Share anyway: Alice's proof format turns auto accept off for that exchange, and she picks the credential with `shareRevoked`.
+- Dated replay: the verifier reuses the nonce of the first request, so the date is the only thing that differs.
 - Stock wallet: Carol's agent puts the unwrapped Credo holder service back, so the request carries Credo's random entropy and no SNARK.
