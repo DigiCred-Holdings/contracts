@@ -50,7 +50,7 @@ Binding behaviour for every v2 client: the sdk (`@ajna-inc/kanon-sdk/v2`), credo
 
 - Create: `registerDid(org, doc)`. The new DID is `PENDING` while the VDR setting `didApprovalRequired` is true (the default) and `APPROVED` at once when it is false. A `PENDING` DID resolves like any other, with `didStatus: PENDING`.
 - Only VDR governance changes DID status, through `setDidStatus` (for example `PENDING` to `APPROVED`, one proposal can batch many). There is no `deactivateDid`. The governance org DID can be `SUSPENDED` but never `REVOKED` or `ARCHIVED` (`GovernanceOrgNotClosable`).
-- Update: `updateDid(org, doc)` for key rotation, by the org admin, while the DID is `PENDING` or `APPROVED`.
+- Update: `updateDid(org, doc)` for key rotation, by the org admin, while the DID is `PENDING` or `APPROVED`. The status does not change, so approval vouches for the org behind the DID and not for its later keys or service endpoints. Whoever checks a VC or JWT against those keys trusts the org admin for them.
 - Deactivate: always a clear failure, "not supported, DID status is changed by VDR governance". No transaction is sent.
 
 ## AnonCreds objects
@@ -103,8 +103,9 @@ After the AnonCreds proof check passes, for every `did:kanon` cred def reference
 - `authorization.did` is part of `authorized`, so a cred def whose issuer DID is not `APPROVED`, `SUSPENDED` or `ARCHIVED` fails.
 - A `SUSPENDED` issuer org or issuer DID never fails a presentation on its own. It only blocks new cred defs and new KNR-2 leaves. Clients must not add their own status check on top of `authorized` that rejects it.
 - `authorization.grant` is not a layer. A revoked or suspended grant never fails a presentation. Clients must not add it back.
+- An unknown cred def makes `authorization`, `revocationOf` and `verifyNonRevocation` revert `CredDefNotFound`. That is a final reject, not an outage: report it as not found from the `authorization` read and never retry it, even where VER-002 adds `kanon_rev_rpc` for the same id.
 - Reject by default. A config flag may relax it to a warning for tests only.
-- Relying parties: a member key of the issuer org can register a second, non-revocable cred def under the same org DID (even with the same CL `value`), and VER-001 accepts it. To rely on revocation, restrict revocable credentials by `cred_def_id` in the proof request, not only by `schema_id` and `issuer_id` (`REVOCATION.md` section 8).
+- Relying parties: a member key of the issuer org can register a second, non-revocable cred def under the same org DID (even with the same CL `value`), and VER-001 accepts it. Another approved org with a grant on the same schema can do the same with a copied `value`, so `schema_id` alone never gives a revocation guarantee. To rely on revocation, restrict revocable credentials by `cred_def_id` in the proof request, not only by `schema_id` and `issuer_id` (`REVOCATION.md` section 8).
 - Relying parties SHOULD restrict by `cred_def_id` and reveal at least one holder-unique attribute, so a presentation can't be answered with another holder's matching facts.
 
 ## Verifier check (VER-002)
