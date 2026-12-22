@@ -23,10 +23,10 @@ Members vote by hand, so the settings must leave them time. A Governor and its t
 | Setting | Why | 55055 (5 s blocks) | 55056 (2 s blocks) |
 |---|---|---|---|
 | votingDelay | members run the check before voting opens | 720 blocks, 1 hour | 1800 blocks, 1 hour |
-| votingPeriod | every member can vote in time | 17,280 blocks, 1 day | 43,200 blocks, 1 day |
+| votingPeriod | every member can vote in time | 8,640 blocks, 12 hours | 21,600 blocks, 12 hours |
 | timelockDelay | anyone can react to a passed proposal | 86,400 s, 1 day | 3600 s, 1 hour |
 
-The highest allowed are 120,960 blocks (7 days at 5 s, 2.8 days at 2 s) and a 7 day timelock. With the 55055 column one proposal takes about 2 days and 1 hour. 55055 needs three in a row after the deploy: the practice proposal, `registerVdr` and the governance org DID (the deployer removal runs next to `registerVdr`), so about a week.
+The highest allowed are 120,960 blocks (7 days at 5 s, 2.8 days at 2 s) and a 7 day timelock. With the 55055 column one proposal takes about 1 day and 13 hours. 55055 needs three in a row after the deploy: the practice proposal, `registerVdr` and the governance org DID (the deployer removal runs next to `registerVdr`), so about 5 days.
 
 From ops:
 
