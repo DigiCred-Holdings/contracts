@@ -46,6 +46,19 @@ Per issuer, also watch `LeafInserted` and `LeafRevoked` volume against what the 
 
 **Remove the bootstrap deployer.** `propose-deployers.ts` with `KANON_ALLOWLIST_ACTION=remove`, after the last top-level create that needs it. Then `verify-kanon.ts`. The bootstrap never held a role on a timelock or membership (`deployGovernance`), so the allowlist is the only thing to clean up.
 
+**Approve an organization on dev.** Two votes: one adds the org, one approves the DID it registers. `scripts/v2/approve-org.ts` runs each vote from start to end with the member keys in `KANON_55056_KEYS` (at least 2, comma separated, never in a file in this repo). It refuses production, where each member votes with their own key.
+
+```sh
+export KANON_55056_RPC_URL=https://dev-rpc.digicred.services KANON_VDR=wyotest
+export KANON_55056_KEYS=<member key>,<member key>
+# the signing address CrMS shows for the tenant. Prints the org id
+ORG_ADDRESS=0x... ORG_NAME="Dev Clinic" npx hardhat run scripts/v2/approve-org.ts --network kanon-55056
+# after the org is linked and its DID registered (PENDING)
+ORG_ID=<org id> npx hardhat run scripts/v2/approve-org.ts --network kanon-55056
+```
+
+A vote takes about 7 minutes on `wyotest` and one on `citest`. Run one at a time, since the members share a nonce per key.
+
 ## 4. Issuer key compromise
 
 In CrMS each tenant has one Kanon key, held by the multitenant agent. That key is the org admin, signs every write, and sits next to the tenant's CL private keys. So a thief acts from the known admin address, and looking only for unknown member addresses finds nothing. Stolen keys are out of scope for machine trust (ORG-012), and this is the response.
