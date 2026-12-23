@@ -25,8 +25,9 @@ contract KanonGovernor is
     /// 7 days of 5 s blocks.
     uint48 public constant MAX_VOTING_DELAY = 120_960;
     uint32 public constant MAX_VOTING_PERIOD = 120_960;
-    /// The highest percent at which every Governor of 3 or more members still passes a proposal with one member missing.
-    uint256 public constant MAX_QUORUM_PERCENT = 66;
+    uint256 public constant MIN_QUORUM_PERCENT = 20;
+    /// Above 66 a Governor of 3 can't pass anything once one member key is lost, and at 100 no Governor can.
+    uint256 public constant MAX_QUORUM_PERCENT = 100;
 
     error GovernorTooFewMembers(uint256 members, uint256 minimum);
     error GovernorThresholdFixed(uint256 threshold);
@@ -34,6 +35,7 @@ contract KanonGovernor is
     error GovernorTimelockNotProposer(address timelock);
     error GovernorVotingDelayTooLong(uint256 delay, uint256 maximum);
     error GovernorVotingPeriodTooLong(uint256 period, uint256 maximum);
+    error GovernorQuorumTooLow(uint256 percent, uint256 minimum);
     error GovernorQuorumTooHigh(uint256 percent, uint256 maximum);
 
     constructor(
@@ -118,6 +120,7 @@ contract KanonGovernor is
     }
 
     function _updateQuorumNumerator(uint256 newQuorumNumerator) internal override {
+        if (newQuorumNumerator < MIN_QUORUM_PERCENT) revert GovernorQuorumTooLow(newQuorumNumerator, MIN_QUORUM_PERCENT);
         if (newQuorumNumerator > MAX_QUORUM_PERCENT) revert GovernorQuorumTooHigh(newQuorumNumerator, MAX_QUORUM_PERCENT);
         super._updateQuorumNumerator(newQuorumNumerator);
     }

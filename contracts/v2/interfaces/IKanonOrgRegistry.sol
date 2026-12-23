@@ -72,7 +72,7 @@ interface IKanonOrgRegistry {
     /// GOVERNANCE_ROLE.
     function setCapabilities(bytes16 orgId, Capabilities calldata caps) external;
 
-    /// GOVERNANCE_ROLE. Recovery when the admin key is lost or compromised, in any org status. Like every admin
+    /// GOVERNANCE_ROLE. Recovery when the admin key is lost or compromised, in any org status and while paused. Like every admin
     /// change it drops pending invites and admin offers. It also clears a committed next admin.
     function replaceAdmin(bytes16 orgId, address newAdmin) external;
 

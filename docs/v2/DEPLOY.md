@@ -13,7 +13,7 @@ Product decisions:
 - [ ] Kanon members, 3 or more addresses, for 55056 and for 55055. For each member: how they sign (a cast keystore or a Ledger), and on 55055 how they reach a node that takes writes (below)
 - [ ] For each VDR: its name, its members (3 or more), the governance org name, the https governance endpoint, the metadata URI (may be empty) and the revocation grace in seconds (0 to 60, `docs/v2/REVOCATION.md` section 12 item 1)
 - [ ] Which keys the governance org DID lists (`governanceDidKeys`, 16 at most)
-- [ ] Voting settings for Kanon and each VDR: voting delay and voting period in blocks, quorum percent (50 to 66), timelock delay in seconds. See the table below
+- [ ] Voting settings for Kanon and each VDR: voting delay and voting period in blocks, quorum percent (20 to 100, usually 50), timelock delay in seconds. See the table below
 - [ ] The pauser Safe: its signers and threshold (2 or more on 55055)
 - [ ] The trusted setup contributors (three independent ones) and the drand round for the beacon. Prod waits for this ceremony (section 4.1)
 - [ ] The fork time `T` for 55056 and for 55055

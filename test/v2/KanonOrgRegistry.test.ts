@@ -1062,7 +1062,7 @@ describe("KanonOrgRegistry", function () {
   });
 
   describe("pause", function () {
-    it("blocks every write", async function () {
+    it("blocks every write except governance replaceAdmin", async function () {
       const { orgs, roles, others } = reg;
       const orgId = await registerOrg(reg, others[0]);
       await addMember(reg, others[0], orgId, others[1]);
@@ -1078,7 +1078,6 @@ describe("KanonOrgRegistry", function () {
         () => gov.registerOrg(uuidV4(), others[4].address, "x", ALL_CAPS, Status.APPROVED),
         () => gov.setOrgStatus(orgId, Status.SUSPENDED),
         () => gov.setCapabilities(orgId, NO_CAPS),
-        () => gov.replaceAdmin(orgId, others[4].address),
         () => admin.transferAdmin(orgId, others[4].address),
         () => orgs.connect(others[7]).acceptAdmin(orgId),
         () => admin.cancelAdminTransfer(orgId),
@@ -1090,8 +1089,12 @@ describe("KanonOrgRegistry", function () {
         () => orgs.connect(others[9]).rotateAdmin(committed, salt, ethers.id("next")),
       ];
       for (const call of calls) await expect(call()).to.be.revertedWithCustomError(orgs, "EnforcedPause");
+      await expect(admin.replaceAdmin(orgId, others[3].address)).to.be.revertedWithCustomError(orgs, "AccessControlUnauthorizedAccount");
+      await gov.replaceAdmin(orgId, others[3].address);
+      expect(await orgs.isAdmin(orgId, others[3].address)).to.equal(true);
+      expect(await orgs.isAdmin(orgId, others[0].address)).to.equal(false);
       await unpause(orgs, roles);
-      await admin.addMember(orgId, others[4].address);
+      await orgs.connect(others[3]).addMember(orgId, others[4].address);
       await orgs.connect(others[9]).rotateAdmin(committed, salt, ethers.id("next"));
     });
   });

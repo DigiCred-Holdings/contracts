@@ -66,8 +66,8 @@ export interface GovernancePolicy {
 }
 
 export const GOVERNANCE_POLICY: GovernancePolicy = {
-  minQuorumPercent: 50n,
-  maxQuorumPercent: 66n,
+  minQuorumPercent: 20n,
+  maxQuorumPercent: 100n,
   maxVotingDelay: 120_960n,
   minVotingPeriod: 1n,
   maxVotingPeriod: 120_960n,

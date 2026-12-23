@@ -18,12 +18,9 @@ import {
   requireVerifierAllowed,
 } from "./lib";
 
-// quorum is max(2 FOR votes, 50 percent rounded up), so 3 members need 2 and 5 need 3
-export const KANON_QUORUM_PERCENT = 50;
 export const DEFAULT_GRACE_SECONDS = 60;
 
-export interface DeployKanonParams extends Omit<VotingParams, "quorumPercent"> {
-  quorumPercent?: number;
+export interface DeployKanonParams extends VotingParams {
   pauser: string;
   members: string[];
 }
@@ -98,7 +95,6 @@ export async function deployKanon(p: DeployKanonParams, journal: DeployJournal =
   const gov = await deployGovernance(
     {
       ...p,
-      quorumPercent: p.quorumPercent ?? KANON_QUORUM_PERCENT,
       name: "Kanon",
       symbol: "KANON",
     },

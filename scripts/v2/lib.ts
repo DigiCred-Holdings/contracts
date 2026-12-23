@@ -53,10 +53,13 @@ export function requireMinMembers(members: readonly string[]): void {
   }
 }
 
+// quorum is max(2 FOR votes, 50 percent rounded up), so 3 members need 2 and 5 need 3
+export const DEFAULT_QUORUM_PERCENT = 50;
+
 export interface VotingParams {
   votingDelay: number;
   votingPeriod: number;
-  quorumPercent: number;
+  quorumPercent?: number;
   timelockDelay: number;
 }
 
@@ -136,7 +139,7 @@ export async function deployGovernance(
     (o) =>
       ethers.deployContract(
         "KanonGovernor",
-        [`${p.name} Governor`, predicted.membership, predicted.timelock, p.votingDelay, p.votingPeriod, p.quorumPercent],
+        [`${p.name} Governor`, predicted.membership, predicted.timelock, p.votingDelay, p.votingPeriod, p.quorumPercent ?? DEFAULT_QUORUM_PERCENT],
         o,
       ),
     predicted.governor,

@@ -68,7 +68,7 @@ contract KanonOrgRegistry is KanonRegistryBase, IKanonOrgRegistry {
         emit OrgCapabilitiesChanged(orgId, caps);
     }
 
-    function replaceAdmin(bytes16 orgId, address newAdmin) external whenNotPaused onlyRole(GOVERNANCE_ROLE) {
+    function replaceAdmin(bytes16 orgId, address newAdmin) external onlyRole(GOVERNANCE_ROLE) {
         _existing(orgId);
         _changeAdmin(orgId, newAdmin, true);
         OrgStorage storage s = _s();

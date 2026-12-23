@@ -42,7 +42,7 @@
       ],
       "votingDelay": "<pending: blocks of 5 s>",
       "votingPeriod": "<pending: blocks of 5 s>",
-      "quorumPercent": "<pending: 50 to 66>",
+      "quorumPercent": "<pending: 20 to 100>",
       "timelockDelay": "<pending: seconds>"
     }
   ],

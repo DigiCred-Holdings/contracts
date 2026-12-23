@@ -3,7 +3,7 @@ import hre, { ethers, network } from "hardhat";
 import { loadFixture, mine } from "@nomicfoundation/hardhat-network-helpers";
 import { BaseContract, Signer } from "ethers";
 import { KanonMembership } from "../../typechain-types";
-import { KANON_QUORUM_PERCENT, KanonDeployment, deployKanon, deployVdr } from "../../scripts/v2/deploy";
+import { KanonDeployment, deployKanon, deployVdr } from "../../scripts/v2/deploy";
 import {
   DEV_CHAIN_IDS,
   GovernanceDeployment,
@@ -297,7 +297,6 @@ describe("v2 Kanon governance", () => {
       pauser: await pauser.getAddress(),
       members: await Promise.all([m1, m2, m3].map((m) => m.getAddress())),
     });
-    expect(KANON_QUORUM_PERCENT).to.equal(50);
     expect(await kanon.governor["quorumNumerator()"]()).to.equal(50n);
     await mine(1);
     expect(await kanon.governor.quorum((await ethers.provider.getBlockNumber()) - 1)).to.equal(2n);
@@ -421,7 +420,8 @@ describe("v2 Kanon governance", () => {
     const cases: [BaseContract, string, unknown[], string][] = [
       [g, "setVotingDelay", [120_961n], "GovernorVotingDelayTooLong"],
       [g, "setVotingPeriod", [120_961n], "GovernorVotingPeriodTooLong"],
-      [g, "updateQuorumNumerator", [67n], "GovernorQuorumTooHigh"],
+      [g, "updateQuorumNumerator", [19n], "GovernorQuorumTooLow"],
+      [g, "updateQuorumNumerator", [101n], "GovernorQuorumTooHigh"],
       [g, "updateTimelock", [await unbound.getAddress()], "GovernorTimelockNotProposer"],
       [t, "updateDelay", [7n * 86_400n + 1n], "TimelockDelayTooLong"],
       [t, "revokeRole", [await t.PROPOSER_ROLE(), governor], "TimelockLastHolder"],
@@ -441,13 +441,13 @@ describe("v2 Kanon governance", () => {
       g.interface.encodeFunctionData("updateQuorumNumerator", [await g.MAX_QUORUM_PERCENT()]),
     ];
     await proposeAndExecute(g, [governor, governor, governor], [0n, 0n, 0n], bounds, "Settings at the bounds", voters);
-    // 66 percent of 5 members is 4 votes
-    await proposeAndExecute(g, [timelock], [0n], [t.interface.encodeFunctionData("updateDelay", [await t.MAX_DELAY()])], "Delay at the bound", members.slice(0, 4));
+    // 100 percent of 5 members is all 5
+    await proposeAndExecute(g, [timelock], [0n], [t.interface.encodeFunctionData("updateDelay", [await t.MAX_DELAY()])], "Delay at the bound", members);
     expect(await g.votingDelay()).to.equal(120_960n);
     expect(await g.votingPeriod()).to.equal(120_960n);
-    expect(await g["quorumNumerator()"]()).to.equal(66n);
+    expect(await g["quorumNumerator()"]()).to.equal(100n);
     expect(await t.getMinDelay()).to.equal(7n * 86_400n);
-    await proposeAndExecute(g, [governor], [0n], [g.interface.encodeFunctionData("setVotingDelay", [2n])], "Still governable", members.slice(0, 4));
+    await proposeAndExecute(g, [governor], [0n], [g.interface.encodeFunctionData("setVotingDelay", [2n])], "Still governable", members);
     expect(await g.votingDelay()).to.equal(2n);
   });
 
@@ -457,7 +457,8 @@ describe("v2 Kanon governance", () => {
     const base = { ...VOTING, name: "Bad", symbol: "BAD", members };
     const governor = await ethers.getContractFactory("KanonGovernor");
     const timelock = await ethers.getContractFactory("KanonTimelockV2");
-    await expect(deployGovernance({ ...base, quorumPercent: 67 })).to.be.revertedWithCustomError(governor, "GovernorQuorumTooHigh");
+    await expect(deployGovernance({ ...base, quorumPercent: 19 })).to.be.revertedWithCustomError(governor, "GovernorQuorumTooLow");
+    await expect(deployGovernance({ ...base, quorumPercent: 101 })).to.be.revertedWithCustomError(governor, "GovernorQuorumTooHigh");
     await expect(deployGovernance({ ...base, votingDelay: 120_961 })).to.be.revertedWithCustomError(governor, "GovernorVotingDelayTooLong");
     await expect(deployGovernance({ ...base, votingPeriod: 120_961 })).to.be.revertedWithCustomError(governor, "GovernorVotingPeriodTooLong");
     await expect(deployGovernance({ ...base, timelockDelay: 7 * 86_400 + 1 })).to.be.revertedWithCustomError(timelock, "TimelockDelayTooLong");
@@ -679,7 +680,7 @@ describe("v2 governance minimums: 3 members, 2 FOR votes", () => {
     const members = signers.slice(1, 4);
     const g = await deployGovernance({
       ...VOTING,
-      quorumPercent: 1,
+      quorumPercent: 20,
       name: "Low",
       symbol: "LOW",
       members: await Promise.all(members.map((m) => m.getAddress())),
@@ -687,6 +688,20 @@ describe("v2 governance minimums: 3 members, 2 FOR votes", () => {
     await mine(1);
     expect(await g.governor.quorum(BigInt(await ethers.provider.getBlockNumber()) - 1n)).to.equal(2n);
     expect(await stateAfterVotes(g, members, [FOR])).to.equal(DEFEATED);
+  });
+
+  it("at 100 percent every member has to vote FOR", async () => {
+    const members = (await ethers.getSigners()).slice(1, 4);
+    const g = await deployGovernance({
+      ...VOTING,
+      quorumPercent: 100,
+      name: "All",
+      symbol: "ALL",
+      members: await Promise.all(members.map((m) => m.getAddress())),
+    });
+    await mine(1);
+    expect(await stateAfterVotes(g, members, [FOR, FOR])).to.equal(DEFEATED);
+    expect(await stateAfterVotes(g, members, [FOR, FOR, FOR])).to.equal(SUCCEEDED);
   });
 
   it("refuses a proposal while the Governor has fewer than 3 members", async () => {

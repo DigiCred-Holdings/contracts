@@ -8,7 +8,6 @@ import { DEPLOY_ALLOWLIST_ADDRESS, requireDeployableChain, requireVerifierAllowe
 import { realNetworkProblem } from "./network-config";
 
 const VOTING = { votingDelay: 1, votingPeriod: 5, timelockDelay: 1 };
-const VDR_QUORUM_PERCENT = 51;
 const SECP256K1 = 1;
 
 // Which keys the governance org DID lists is pending Dave. Locally it lists member A's key in no verification
@@ -42,7 +41,6 @@ async function main(): Promise<void> {
   await verifier.waitForDeployment();
   const vdr = await deployVdr({
     ...VOTING,
-    quorumPercent: VDR_QUORUM_PERCENT,
     kanon,
     name: "wyedu",
     governanceOrgId: "0x3f2504e04f8941d39a0c0305e82c3301",

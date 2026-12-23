@@ -5,7 +5,7 @@ import { getCreateAddress } from "ethers";
 import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
 import { KanonDeployment, VdrDeployment, deployKanon, deployVdr, registerGovernanceDid, registerVdrViaKanon } from "../../scripts/v2/deploy";
 import { proposeAndExecute, withProposer } from "../../scripts/v2/lib";
-import { VetParams, ZERO_ROOT, describeGovernance, describeVdr, membersOf, vetVdr } from "../../scripts/v2/verify-vdr";
+import { GOVERNANCE_POLICY, VetParams, ZERO_ROOT, describeGovernance, describeVdr, membersOf, vetVdr } from "../../scripts/v2/verify-vdr";
 import { KanonGovernor, KanonOrgRegistry, KanonRevocationRegistry, KanonSchemaRegistry } from "../../typechain-types";
 import { deployMockOrgSource, deployVdrInfo } from "./platformHelpers";
 import { ALL_CAPS, Status, deployMockVerifier, deployRegistries, minimalDidDoc, uuidV4 } from "./helpers";
@@ -249,11 +249,12 @@ describe("v2 verify-vdr", () => {
   });
 
   it("flags settings outside the governance policy", async () => {
-    const s = await deployStack(40);
-    const problems = await s.vet();
-    expect(problems).to.deep.equal([
-      `vdrGovernor ${await s.vdr.governor.getAddress()}: quorum is 40 percent, policy allows 50 to 66`,
+    const s = await deployStack();
+    const policy = { ...GOVERNANCE_POLICY, maxQuorumPercent: 50n };
+    expect((await vetVdr({ ...s.params, policy })).problems).to.deep.equal([
+      `vdrGovernor ${await s.vdr.governor.getAddress()}: quorum is 51 percent, policy allows 20 to 50`,
     ]);
+    for (const quorum of [20, 100]) expect(await (await deployStack(quorum)).vet()).to.deep.equal([]);
   });
 
   it("flags a revocation grace above the policy, which deployVdr takes as a parameter (REV-015, NFR-005)", async () => {
