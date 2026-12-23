@@ -113,6 +113,21 @@ describe("Multisig + Timelock integration", () => {
     expect(implAddr.toLowerCase()).to.equal((await newImpl.getAddress()).toLowerCase());
   });
 
+  it("the Safe holds CANCELLER and can cancel a wrong call within the delay", async () => {
+    const { safe, anotherUser, timelock, orgRegistry, MIN_DELAY } = await loadFixture(deployTimelockedSystem);
+    expect(await timelock.hasRole(await timelock.CANCELLER_ROLE(), await safe.getAddress())).to.equal(true);
+    const calldata = orgRegistry.interface.encodeFunctionData("approveOrg", ["0x" + "11".repeat(32)]);
+    const target = await orgRegistry.getAddress();
+    const salt = ethers.hexlify(ethers.randomBytes(32));
+    await timelock.connect(safe).schedule(target, 0, calldata, ethers.ZeroHash, salt, MIN_DELAY);
+    const id = await timelock.hashOperation(target, 0, calldata, ethers.ZeroHash, salt);
+    await expect(timelock.connect(anotherUser).cancel(id)).to.be.reverted;
+    await timelock.connect(safe).cancel(id);
+    expect(await timelock.isOperation(id)).to.equal(false);
+    await time.increase(MIN_DELAY + 1);
+    await expect(timelock.connect(safe).execute(target, 0, calldata, ethers.ZeroHash, salt)).to.be.reverted;
+  });
+
   it("non-Safe address cannot schedule or execute", async () => {
     const { anotherUser, timelock, orgRegistry, MIN_DELAY } = await loadFixture(deployTimelockedSystem);
     const calldata = orgRegistry.interface.encodeFunctionData("approveOrg", ["0x" + "11".repeat(32)]);

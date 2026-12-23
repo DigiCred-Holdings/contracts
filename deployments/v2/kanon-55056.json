@@ -1,0 +1,289 @@
+{
+  "network": "kanon-55056",
+  "chainId": "55056",
+  "genesisHash": "0x1e2d3fd8584137237d0902007a0349111b5289d2af2d3e18a0f03d7be6161e58",
+  "configHash": "0x5e1e4d984b43d488bd59160954f8b0cb3b7195ae5d6a162b5c199388d9d75b06",
+  "deployKey": "0xD099Ccc9A9151ED9660d669Ca93Ba4751d868Cee",
+  "pauser": "0xb292d5C0075eB5a87DebF271E3B2757229Fd99f8",
+  "status": "deployed",
+  "startedAt": "2026-12-22T13:07:27.598Z",
+  "firstBlock": 6693850,
+  "firstBlockHash": "0xdee6e44654d9de2d126238985f7b72e0ce7f0621a1f54a89c99ad442c63ef9b4",
+  "source": {
+    "commit": "d7ce16ac57171272235be9aecff878ee0814ccaf",
+    "changed": []
+  },
+  "buildInfo": {
+    "contracts/v2/verifiers/KanonNrVerifierV2.sol:KanonNrVerifierV2": "20f302551942acb5576cf3619de1e07f",
+    "poseidon-solidity/PoseidonT4.sol:PoseidonT4": "b41258fb7aec9d1465f414d3e4dabdda",
+    "contracts/v2/governance/KanonMembership.sol:KanonMembership": "68f2725c2584346d73560e67d1c0c95f",
+    "contracts/v2/governance/KanonTimelockV2.sol:KanonTimelockV2": "68f2725c2584346d73560e67d1c0c95f",
+    "contracts/v2/governance/KanonGovernor.sol:KanonGovernor": "68f2725c2584346d73560e67d1c0c95f",
+    "contracts/v2/resolver/KanonResolverRegistry.sol:KanonResolverRegistry": "68f2725c2584346d73560e67d1c0c95f",
+    "contracts/v2/registries/KanonOrgRegistry.sol:KanonOrgRegistry": "68f2725c2584346d73560e67d1c0c95f",
+    "contracts/v2/registries/KanonDidRegistry.sol:KanonDidRegistry": "68f2725c2584346d73560e67d1c0c95f",
+    "contracts/v2/registries/KanonSchemaRegistry.sol:KanonSchemaRegistry": "68f2725c2584346d73560e67d1c0c95f",
+    "contracts/v2/registries/KanonCredDefRegistry.sol:KanonCredDefRegistry": "68f2725c2584346d73560e67d1c0c95f",
+    "contracts/v2/registries/KanonRevocationRegistry.sol:KanonRevocationRegistry": "20f302551942acb5576cf3619de1e07f",
+    "contracts/v2/resolver/KanonVdrInfo.sol:KanonVdrInfo": "68f2725c2584346d73560e67d1c0c95f"
+  },
+  "deployAllowlist": null,
+  "vdrs": {
+    "wyotest": {
+      "info": "0x5e1e957F1428e4D162ef6f26cEcd8b065ffF9044",
+      "membership": "0x8eA26871235A19Fe5D975891c57d3f9654Da9307",
+      "timelock": "0xd6A04ae81A12B86d1e32aae701c4617CaA36716b",
+      "governor": "0x6F1562bDb5E5cE85dF63B25C055a8729Afdd861F",
+      "orgRegistry": "0xEa9DA6a5eD478C6e0aEFF83747322F76704CD755",
+      "didRegistry": "0xF6985A4043C71882CD208Be80868A37b8aCb599B",
+      "schemaRegistry": "0x53775453dB1e91289D6263A010fAdab6a74c7D64",
+      "credDefRegistry": "0xd630BC23a77f0FC1161D520c4450f93B47fb1507",
+      "revocationRegistry": "0x749eA939eDD3766718d4D1AB7D6Cd240a7193723"
+    },
+    "citest": {
+      "info": "0xa29D8C02A82396Db0Ee0755579ADD50a6A2E1064",
+      "membership": "0xdc9276B31C80bec9853343B015FF3C3Ca630B832",
+      "timelock": "0x50980BF6E8E07b99d0b9D48A2F1A3ED3c0db9C77",
+      "governor": "0x8be3D45223f5708020F95Bb4FbD06E481fC7cb2D",
+      "orgRegistry": "0x28e3AC4466A7865A4A3ad7C0d54D18EDC2Bbdd5b",
+      "didRegistry": "0xE289B04eC4CE64AB1a235676D9596A58d47E455B",
+      "schemaRegistry": "0xabF987c3D6cAEBD261Ab0C322e654e31a5CFff65",
+      "credDefRegistry": "0x16A4562a6a1fCc960e665EA2310dF175baa6e6c3",
+      "revocationRegistry": "0xBe29D737AAD8a76983B9fBf74026bE3bAEBC2B01"
+    }
+  },
+  "contracts": {
+    "nrVerifier": {
+      "address": "0xE3f54290C90e89C70708c2C532Ea4704a0E0a536",
+      "nonce": 0,
+      "plannedBlock": 6693851,
+      "txHash": "0x71879cd9b36f93ea6fa4e99816048b3fdccf4ed48cd29c9707b4baad1f7b531c",
+      "blockNumber": 6693852
+    },
+    "kanon.poseidonT4": {
+      "address": "0xfE422a6557ed1572162718cfA28E43AF0936C7Af",
+      "nonce": 1,
+      "plannedBlock": 6693853,
+      "txHash": "0x3b97ceb7ea3676855565f61bcd0dac9d498d701e344caa93ebecabdd698b7b62",
+      "blockNumber": 6693855
+    },
+    "kanon.membership": {
+      "address": "0x860650a8a47C9bef8Bb22C9aD1C8c2b149193E87",
+      "nonce": 2,
+      "plannedBlock": 6693855,
+      "txHash": "0xe9874f842cd7bd7dc6b19e6300157cb6463bbbd9c3cf8bfd37851615c67acaa9",
+      "blockNumber": 6693857
+    },
+    "kanon.timelock": {
+      "address": "0xc2082d51762176f95DaEDC996512A73Eb0ccDF41",
+      "nonce": 3,
+      "plannedBlock": 6693857,
+      "txHash": "0x48e46a2fc01b6f2c1a4283b789b5f72794512de9ac6c0dc1dac45e9933dd57a5",
+      "blockNumber": 6693859
+    },
+    "kanon.governor": {
+      "address": "0xe8cB348077E9538e103B19C0388e68F396728110",
+      "nonce": 4,
+      "plannedBlock": 6693859,
+      "txHash": "0xbb1fdb2fe6125a7ced57042659346b3e79b8a86fcb43ea2c7849edb5576934c4",
+      "blockNumber": 6693861
+    },
+    "kanon.resolver": {
+      "address": "0xEab3A39271C52efF17e67ad1b641d7489C7E9F56",
+      "nonce": 6,
+      "plannedBlock": 6693866,
+      "txHash": "0x3a9072a4bca9cf7ec4998499ca398e480ec64ae894bf269550c1d27d52df6061",
+      "blockNumber": 6693869
+    },
+    "vdr.wyotest.membership": {
+      "address": "0x8eA26871235A19Fe5D975891c57d3f9654Da9307",
+      "nonce": 7,
+      "plannedBlock": 6693870,
+      "txHash": "0xcab13da91497f1479af51307f4fa1f8f5e2067653512abb373f3e7e855bce55a",
+      "blockNumber": 6693871
+    },
+    "vdr.wyotest.timelock": {
+      "address": "0xd6A04ae81A12B86d1e32aae701c4617CaA36716b",
+      "nonce": 8,
+      "plannedBlock": 6693871,
+      "txHash": "0xefd83ad270d15591299d3b7dcfbfd9f3c9ceba29dd3bc7824310d0b072a95092",
+      "blockNumber": 6693873
+    },
+    "vdr.wyotest.governor": {
+      "address": "0x6F1562bDb5E5cE85dF63B25C055a8729Afdd861F",
+      "nonce": 9,
+      "plannedBlock": 6693873,
+      "txHash": "0xd03ca7bbfd240fb7a534660cbf287effb6b740c395b1b5d00527c91d15759f06",
+      "blockNumber": 6693875
+    },
+    "vdr.wyotest.orgRegistry": {
+      "address": "0xEa9DA6a5eD478C6e0aEFF83747322F76704CD755",
+      "nonce": 11,
+      "plannedBlock": 6693877,
+      "txHash": "0xf4a46a419a90182ddba49549474e4a14ab44486f9dd0db0ed5b7b06953cffd7d",
+      "blockNumber": 6693881
+    },
+    "vdr.wyotest.didRegistry": {
+      "address": "0xF6985A4043C71882CD208Be80868A37b8aCb599B",
+      "nonce": 13,
+      "plannedBlock": 6693886,
+      "txHash": "0x2c97d6fe9521ca80811da654ef967a5b24e22682b21c829d5edcf223987effdd",
+      "blockNumber": 6693889
+    },
+    "vdr.wyotest.schemaRegistry": {
+      "address": "0x53775453dB1e91289D6263A010fAdab6a74c7D64",
+      "nonce": 15,
+      "plannedBlock": 6693892,
+      "txHash": "0x283432a049fe6d218f9c5c61835827efe76a62c89d71c313f9e930c657f8470c",
+      "blockNumber": 6693895
+    },
+    "vdr.wyotest.credDefRegistry": {
+      "address": "0xd630BC23a77f0FC1161D520c4450f93B47fb1507",
+      "nonce": 17,
+      "plannedBlock": 6693897,
+      "txHash": "0x75c1376a6b1dfc7ff541d32a925f131ae99378adc8ed317616672e95bd03824d",
+      "blockNumber": 6693900
+    },
+    "vdr.wyotest.revocationRegistry": {
+      "address": "0x749eA939eDD3766718d4D1AB7D6Cd240a7193723",
+      "nonce": 19,
+      "plannedBlock": 6693902,
+      "txHash": "0x75fa726cf0a234ab18ec0e296001c0a9d61a301fe7dcd816b2912c281e86f698",
+      "blockNumber": 6693905
+    },
+    "vdr.wyotest.info": {
+      "address": "0x5e1e957F1428e4D162ef6f26cEcd8b065ffF9044",
+      "nonce": 21,
+      "plannedBlock": 6693910,
+      "txHash": "0xc5b423f62e5a26ebac93fa5c036809ea1d1a52e2626b4373a705e8b70686daa2",
+      "blockNumber": 6693913
+    },
+    "vdr.citest.membership": {
+      "address": "0xdc9276B31C80bec9853343B015FF3C3Ca630B832",
+      "nonce": 22,
+      "plannedBlock": 6693914,
+      "txHash": "0x93a19182d5ee129f8158b099b613ceccf503e6327fef0165183e8a2fe1e6b1b8",
+      "blockNumber": 6693915
+    },
+    "vdr.citest.timelock": {
+      "address": "0x50980BF6E8E07b99d0b9D48A2F1A3ED3c0db9C77",
+      "nonce": 23,
+      "plannedBlock": 6693915,
+      "txHash": "0xd583b32136138108ca7bed58b46c26f42679fae045274d861c85f5e08292b05f",
+      "blockNumber": 6693916
+    },
+    "vdr.citest.governor": {
+      "address": "0x8be3D45223f5708020F95Bb4FbD06E481fC7cb2D",
+      "nonce": 24,
+      "plannedBlock": 6693916,
+      "txHash": "0xaade4c39974e9b3c372c33cf00b4b5b5076b13ef63bdb925819d66e8a3d19259",
+      "blockNumber": 6693918
+    },
+    "vdr.citest.orgRegistry": {
+      "address": "0x28e3AC4466A7865A4A3ad7C0d54D18EDC2Bbdd5b",
+      "nonce": 25,
+      "plannedBlock": 6693919,
+      "txHash": "0x5c41e078fe767be493fc7caa5bd27eb2d486c8f3a001ddacf3a7058778b8fb28",
+      "blockNumber": 6693922
+    },
+    "vdr.citest.didRegistry": {
+      "address": "0xE289B04eC4CE64AB1a235676D9596A58d47E455B",
+      "nonce": 26,
+      "plannedBlock": 6693924,
+      "txHash": "0x9cdbfd2876d7184ee784f4b5e02e7baae7d6ee6dc6c36f1ebd1c920a75a7879a",
+      "blockNumber": 6693926
+    },
+    "vdr.citest.schemaRegistry": {
+      "address": "0xabF987c3D6cAEBD261Ab0C322e654e31a5CFff65",
+      "nonce": 27,
+      "plannedBlock": 6693927,
+      "txHash": "0x0e50eb09275ab6458f8f3ddf7baccb801dfd3420ea78d659723805d63d0db441",
+      "blockNumber": 6693930
+    },
+    "vdr.citest.credDefRegistry": {
+      "address": "0x16A4562a6a1fCc960e665EA2310dF175baa6e6c3",
+      "nonce": 28,
+      "plannedBlock": 6693931,
+      "txHash": "0xc99538fd848b32ce85be4ce401e5aecbcade868d96695adcfbb46cc50e8c9e16",
+      "blockNumber": 6693934
+    },
+    "vdr.citest.revocationRegistry": {
+      "address": "0xBe29D737AAD8a76983B9fBf74026bE3bAEBC2B01",
+      "nonce": 29,
+      "plannedBlock": 6693935,
+      "txHash": "0x07808176e3b3ae2bc7fef9075430a8dd8be2710310934d58087fa29497f15944",
+      "blockNumber": 6693938
+    },
+    "vdr.citest.info": {
+      "address": "0xa29D8C02A82396Db0Ee0755579ADD50a6A2E1064",
+      "nonce": 30,
+      "plannedBlock": 6693939,
+      "txHash": "0xc580b05ef2037d1e3f9f7ca37538e65ae4a3b5402922e732efd93002267ed135",
+      "blockNumber": 6693942
+    }
+  },
+  "nrVerifier": "0xE3f54290C90e89C70708c2C532Ea4704a0E0a536",
+  "poseidonT4": "0xfE422a6557ed1572162718cfA28E43AF0936C7Af",
+  "resolverRegistry": "0xEab3A39271C52efF17e67ad1b641d7489C7E9F56",
+  "kanon": {
+    "membership": "0x860650a8a47C9bef8Bb22C9aD1C8c2b149193E87",
+    "timelock": "0xc2082d51762176f95DaEDC996512A73Eb0ccDF41",
+    "governor": "0xe8cB348077E9538e103B19C0388e68F396728110"
+  },
+  "deployAllowlistHandover": "none",
+  "implementations": {
+    "kanon.resolver": {
+      "address": "0x8a749EDaF51B4F498a76A91d46a434A777cf9566",
+      "txHash": "0x9c9dde0fd671e84ed4fe490916fd9b076ef8d5d59176882be61aaf5d39ed58d5"
+    },
+    "vdr.wyotest.orgRegistry": {
+      "address": "0x4544646aDcea618376414A163eee38C105698adB",
+      "txHash": "0xea605e435b67a98e3e4dc0b5dc1e41e2aa82828435bcb7bdc92af03698f12314"
+    },
+    "vdr.wyotest.didRegistry": {
+      "address": "0x98F90AAf246F34E92221dDD9b3e33C019CA4dD3E",
+      "txHash": "0x33551402d325014305272b5ad044f665e4168b98908f661a125f5d10732b4c6e"
+    },
+    "vdr.wyotest.schemaRegistry": {
+      "address": "0x1d12D8d9730740e0D4cDdF7BB619241aC14714F4",
+      "txHash": "0x32acb8c9840ca6fb0ecc9f173a4fdd20b52658018008882e58cb08550a1a28f0"
+    },
+    "vdr.wyotest.credDefRegistry": {
+      "address": "0xFE79eE0AEc30aa0c6C9F5C9BAEA2fA07f29cbCf4",
+      "txHash": "0xdbef187d572aa4d0d8dbf6e37ae1c272bec28dbb223f7aeaa07a82a9fd7421f2"
+    },
+    "vdr.wyotest.revocationRegistry": {
+      "address": "0x779eA9569469efD8bC53594e94453491046EB4cd",
+      "txHash": "0x089b8d2121ab9b34b525de790a1e0e9164dbf901e2dbf7ab97a217c42d1f1ae2"
+    },
+    "vdr.wyotest.info": {
+      "address": "0xC073876b032F95ca22d193BcB5428A1023a13f9E",
+      "txHash": "0x920595303cbb57093798eada8e5df5fd23c0bbdbadfc1565847760c16c1aadc3"
+    },
+    "vdr.citest.orgRegistry": {
+      "address": "0x4544646aDcea618376414A163eee38C105698adB",
+      "txHash": "0xea605e435b67a98e3e4dc0b5dc1e41e2aa82828435bcb7bdc92af03698f12314"
+    },
+    "vdr.citest.didRegistry": {
+      "address": "0x98F90AAf246F34E92221dDD9b3e33C019CA4dD3E",
+      "txHash": "0x33551402d325014305272b5ad044f665e4168b98908f661a125f5d10732b4c6e"
+    },
+    "vdr.citest.schemaRegistry": {
+      "address": "0x1d12D8d9730740e0D4cDdF7BB619241aC14714F4",
+      "txHash": "0x32acb8c9840ca6fb0ecc9f173a4fdd20b52658018008882e58cb08550a1a28f0"
+    },
+    "vdr.citest.credDefRegistry": {
+      "address": "0xFE79eE0AEc30aa0c6C9F5C9BAEA2fA07f29cbCf4",
+      "txHash": "0xdbef187d572aa4d0d8dbf6e37ae1c272bec28dbb223f7aeaa07a82a9fd7421f2"
+    },
+    "vdr.citest.revocationRegistry": {
+      "address": "0x779eA9569469efD8bC53594e94453491046EB4cd",
+      "txHash": "0x089b8d2121ab9b34b525de790a1e0e9164dbf901e2dbf7ab97a217c42d1f1ae2"
+    },
+    "vdr.citest.info": {
+      "address": "0xC073876b032F95ca22d193BcB5428A1023a13f9E",
+      "txHash": "0x920595303cbb57093798eada8e5df5fd23c0bbdbadfc1565847760c16c1aadc3"
+    }
+  },
+  "finishedAt": "2026-12-22T13:10:38.697Z"
+}

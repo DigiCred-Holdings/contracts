@@ -1,0 +1,71 @@
+{
+  "network": "kanon-55056",
+  "chainId": 55056,
+  "genesisHash": "0x1e2d3fd8584137237d0902007a0349111b5289d2af2d3e18a0f03d7be6161e58",
+  "production": false,
+  "deployKey": "0xD099Ccc9A9151ED9660d669Ca93Ba4751d868Cee",
+  "pauser": "0xb292d5C0075eB5a87DebF271E3B2757229Fd99f8",
+  "pauserOwners": [
+    "0xeB3a96f53B02FcD1622b8a804A75b6af5C280154",
+    "0xf1874267BeDBeA73BeCfDd644eE6Dc4aaf574DAA",
+    "0x37573feCe3c5d0C2195fc3644320337104F19F55"
+  ],
+  "pauserThreshold": 2,
+  "devVerifier": true,
+  "verifierVkeyHash": "0xa84663dd6f791fdc076c1266bc529f7d22bef416e1db79d925c354d2f5f427f9",
+  "kanon": {
+    "members": [
+      "0xFfF0ABFB55aE48217e202c67f91986bc722C3d31",
+      "0x2BDa238D731757f5a72cA8c3e9cFEB0A12cA2A4D",
+      "0x89833EC314fE50c239fA3545DB11f868870C0d40"
+    ],
+    "votingDelay": 15,
+    "votingPeriod": 150,
+    "quorumPercent": 50,
+    "timelockDelay": 60
+  },
+  "vdrs": [
+    {
+      "name": "wyotest",
+      "governanceOrgId": "0x6f6fbac3205d4267a3bb5986f7174059",
+      "governanceOrgName": "DigiCred Wyoming Test (dev)",
+      "endpoint": "https://digicred.co",
+      "metadataURI": "",
+      "graceSeconds": 60,
+      "governanceDidKeys": [
+        "0x02e9b331483ccfaa1b5c1d4ffb22bf9da2cdc79d56908942179d0ef641bf1b99bd"
+      ],
+      "members": [
+        "0xFfF0ABFB55aE48217e202c67f91986bc722C3d31",
+        "0x2BDa238D731757f5a72cA8c3e9cFEB0A12cA2A4D",
+        "0x89833EC314fE50c239fA3545DB11f868870C0d40"
+      ],
+      "votingDelay": 15,
+      "votingPeriod": 150,
+      "quorumPercent": 51,
+      "timelockDelay": 60
+    },
+    {
+      "name": "citest",
+      "governanceOrgId": "0x23425459e61f430aa41876f8f2a36b27",
+      "governanceOrgName": "DigiCred CI tests (dev)",
+      "endpoint": "https://digicred.co",
+      "metadataURI": "",
+      "graceSeconds": 60,
+      "governanceDidKeys": [
+        "0x02e9b331483ccfaa1b5c1d4ffb22bf9da2cdc79d56908942179d0ef641bf1b99bd"
+      ],
+      "members": [
+        "0xFfF0ABFB55aE48217e202c67f91986bc722C3d31",
+        "0x2BDa238D731757f5a72cA8c3e9cFEB0A12cA2A4D",
+        "0x89833EC314fE50c239fA3545DB11f868870C0d40"
+      ],
+      "votingDelay": 1,
+      "votingPeriod": 10,
+      "quorumPercent": 51,
+      "timelockDelay": 10
+    }
+  ],
+  "removeAfterDeploy": [],
+  "keepDeployers": []
+}

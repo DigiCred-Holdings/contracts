@@ -1,5 +1,7 @@
 # kanonv2 Operations Runbook
 
+> v1 only (Safe multisig, Halo2 verifier, `MerkleStateRegistry`). For the v2 contracts see [`docs/v2/OPERATIONS.md`](v2/OPERATIONS.md).
+
 Covers monitoring, alerting, incident response, and key custody for a production kanonv2 deployment.
 
 ---

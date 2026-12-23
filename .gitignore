@@ -35,3 +35,12 @@ circom/build/prod/*.ptau
 circom/build/prod/Verifier.sol
 circom/build/prod/verification_key.json
 !circom/build/prod/transcript.txt
+
+# KNR-2 dev circuit build (circom/v2/build.sh). Hashes are pinned in circom/v2/manifest.json.
+build/circom/v2/
+
+# OpenZeppelin manifests of the v2 deploys (docs/v2/DEPLOY.md). Local chains reuse these chain ids.
+.openzeppelin/unknown-55055.json
+.openzeppelin/unknown-55056.json
+# deploy-network.ts holds this while a deploy runs
+deployments/v2/*.lock
