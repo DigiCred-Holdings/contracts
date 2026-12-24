@@ -63,13 +63,17 @@ interface IKanonDidRegistry {
     error EmptyField();
     error InvalidFragment(bytes32 id);
     error InvalidPublicKey();
+    error DuplicateAlsoKnownAs(string uri);
     error ZeroAddress();
     error GovernanceOrgNotClosable(bytes16 orgId);
 
     event DidRegistered(bytes16 indexed orgId, KanonTypes.Status status);
     event DidUpdated(bytes16 indexed orgId);
-    /// Emitted by registerDid and updateDid. previousChange is the block of the DidDocumentSet before it, zero for the first.
+    /// Emitted by registerDid, updateDid and setAlsoKnownAs. previousChange is the block of the DidDocumentSet before it,
+    /// zero for the first.
     event DidDocumentSet(bytes16 indexed orgId, uint64 version, uint64 previousChange, DidDocument doc);
+    /// The full list from `version` on, until the next AlsoKnownAsSet. Follows the DidDocumentSet of the same version.
+    event AlsoKnownAsSet(bytes16 indexed orgId, uint64 version, string[] uris);
     event DidStatusChanged(bytes16 indexed orgId, KanonTypes.Status from, KanonTypes.Status to, bool byGovernance);
     event DidApprovalRequiredSet(bool required);
 
@@ -79,6 +83,10 @@ interface IKanonDidRegistry {
 
     /// Org admin only, for key rotation. The DID must be PENDING or APPROVED and the org APPROVED or SUSPENDED.
     function updateDid(bytes16 orgId, DidDocument calldata doc) external;
+
+    /// Same rules as updateDid. Replaces the whole list, and an empty one clears it. At most 16 distinct entries of 1 to
+    /// 512 bytes. The registry does not check that an entry is a URI or that it names this DID back, clients do.
+    function setAlsoKnownAs(bytes16 orgId, string[] calldata uris) external;
 
     /// GOVERNANCE_ROLE. Follows KanonTypes.canTransition, and may also move an ARCHIVED DID to REVOKED.
     function setDidStatus(bytes16 orgId, KanonTypes.Status to) external;
@@ -93,6 +101,9 @@ interface IKanonDidRegistry {
 
     /// Version and block (ERC-1056 changed) of the latest DidDocumentSet, where the walk back through previousChange starts.
     function versionOf(bytes16 orgId) external view returns (uint64 latestVersion, uint64 changed);
+
+    /// The DID document's alsoKnownAs. Has no revert of its own, empty when unset or when there is no DID.
+    function alsoKnownAsOf(bytes16 orgId) external view returns (string[] memory);
 
     /// DID status and the owner org status, so resolvers can report both.
     function stateOf(bytes16 orgId) external view returns (KanonTypes.Status didStatus, KanonTypes.Status orgStatus);

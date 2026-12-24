@@ -35,7 +35,7 @@ Watch these events on every v2 contract and alert unless the emitting transactio
 - `OrgAdminChanged`: with `byGovernance=true` expected only from the VDR timelock. With `byGovernance=false` it is an org-initiated handover (`transferAdmin`, then `acceptAdmin` by the new admin, `/did-kanon/v2/org/admin` and `/did-kanon/v2/org/admin/accept` in the ACA-Py plugin), or a `rotateAdmin` by the committed next admin (`AdminRotated` in the same transaction). Not a governance bypass, but confirm each one with the issuer: a thief with the admin key can hand the org to itself and lock the issuer out (section 4).
 - `NextAdminCommitted`: confirm each one with the issuer. On an org with no commitment, a thief with the admin key can commit its own next admin, which blocks `transferAdmin` and leaves only governance `replaceAdmin` to take the org back (section 4). `NextAdminCleared` comes only from `replaceAdmin`.
 
-Per issuer, also watch `LeafInserted` and `LeafRevoked` volume against what the issuer platform sent. A burst it did not send is a stolen key (section 4). Watch `DidUpdated` too and confirm each one with the issuer: an update replaces keys and service endpoints and an `APPROVED` DID stays `APPROVED`.
+Per issuer, also watch `LeafInserted` and `LeafRevoked` volume against what the issuer platform sent. A burst it did not send is a stolen key (section 4). Watch `DidUpdated` and `AlsoKnownAsSet` too and confirm each one with the issuer: an update replaces keys and service endpoints, `AlsoKnownAsSet` replaces the linked DIDs, and an `APPROVED` DID stays `APPROVED`.
 
 ## 3. Governance keys
 
@@ -80,6 +80,7 @@ If the org committed a next admin (`nextAdminDigestOf(orgId)` is not zero), the 
    - `LeafInserted` in each of the org's revocable cred defs: compare the indices with the issuer's own records (CrMS `KanonLeafRecord`) and revoke every index with no matching record. A planted leaf is a fully valid revocable credential when the thief also has the CL key.
    - `CredDefRegistered`: set every cred def registered in the window to REVOKED (SUSPENDED while still investigating). An alias cred def with the same CL `value` and no revocation passes wherever a relying party pins only `schema_id` and issuer.
    - `DidUpdated`: the new admin restores the DID document with fresh keys (`updateDid` works while the org is SUSPENDED).
+   - `AlsoKnownAsSet`: the new admin puts the right list back with `setAlsoKnownAs`. `updateDid` does not touch it.
    - `LeafRevoked`: revocation is final (REV-012). List the indices the thief revoked and plan reissue for those holders.
 3. If the agent or the CL private keys may be exposed, set every cred def of the org, revocable and non-revocable, to SUSPENDED or REVOKED and reissue under new cred defs with new keys.
 4. The new admin rotates the DID document keys (`updateDid`), while the org is still suspended if it was suspended. Once triage is done, a VDR proposal sets a suspended org back to APPROVED. The same proposal lifts the cred defs step 1 suspended, unless step 3 replaces them: to APPROVED, or to ARCHIVED for one that was ARCHIVED before, since APPROVED reverts the whole proposal there. After step 1 the new admin then commits a fresh cold next admin (`commitNextAdmin` needs the org PENDING or APPROVED).

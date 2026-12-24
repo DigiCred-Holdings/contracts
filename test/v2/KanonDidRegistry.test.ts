@@ -21,8 +21,10 @@ import {
   storageAt,
   unpause,
   uuidV4,
+  rolesArg,
 } from "./helpers";
-import { IKanonDidRegistry } from "../../typechain-types";
+import before from "./vectors/did-registry-before-also-known-as.json";
+import { IKanonDidRegistry, KanonDidRegistry } from "../../typechain-types";
 
 type Doc = IKanonDidRegistry.DidDocumentStruct;
 
@@ -399,6 +401,131 @@ describe("KanonDidRegistry", function () {
     });
   });
 
+  describe("setAlsoKnownAs", function () {
+    const WEB = "did:web:district.example";
+    const URIS = [WEB, "https://district.example"];
+
+    beforeEach(async function () {
+      await reg.dids.connect(admin).registerDid(orgId, validDoc());
+    });
+
+    it("replaces the whole list, and an empty list clears it", async function () {
+      const { dids } = reg;
+      expect(await dids.alsoKnownAsOf(orgId)).to.deep.equal([]);
+      for (const uris of [URIS, ["did:web:other.example"], [...URIS, "urn:x:1"], []]) {
+        await dids.connect(admin).setAlsoKnownAs(orgId, uris);
+        expect(await dids.alsoKnownAsOf(orgId)).to.deep.equal(uris);
+      }
+    });
+
+    it("is a new version: updatedAt, versionOf, one DidDocumentSet with the stored document, then AlsoKnownAsSet", async function () {
+      const { dids } = reg;
+      const event = dids.interface.getEvent("DidDocumentSet");
+      const encode = (doc: unknown): string => ethers.AbiCoder.defaultAbiCoder().encode([event.inputs[3]], [doc]);
+      const before = await dids.getDid(orgId);
+      const { changed } = await dids.versionOf(orgId);
+      const receipt = (await (await dids.connect(admin).setAlsoKnownAs(orgId, URIS)).wait())!;
+      const logs = receipt.logs.map((log) => dids.interface.parseLog(log)!);
+      expect(logs.map((l) => l.name)).to.deep.equal(["DidDocumentSet", "AlsoKnownAsSet"]);
+      expect(logs[0].args.slice(0, 3)).to.deep.equal([orgId, 2n, changed]);
+      expect(encode(logs[0].args.doc)).to.equal(encode(validDoc()));
+      expect(logs[1].args.toArray(true)).to.deep.equal([orgId, 2n, URIS]);
+      expect(await dids.versionOf(orgId)).to.deep.equal([2n, BigInt(receipt.blockNumber)]);
+
+      const after = await dids.getDid(orgId);
+      expect(encode(after.doc)).to.equal(encode(before.doc));
+      expect([after.status, after.createdAt]).to.deep.equal([before.status, before.createdAt]);
+      expect(after.updatedAt).to.equal(BigInt((await receipt.getBlock()).timestamp)).and.greaterThan(before.updatedAt);
+    });
+
+    it("updateDid and setDidStatus leave the list alone, and logs give the list of every version", async function () {
+      const { dids, roles } = reg;
+      const signer = dids.connect(admin);
+      await signer.setAlsoKnownAs(orgId, URIS);
+      await signer.updateDid(orgId, { ...validDoc(), services: [] });
+      await dids.connect(roles.governance).setDidStatus(orgId, Status.APPROVED);
+      expect(await dids.alsoKnownAsOf(orgId)).to.deep.equal(URIS);
+      await signer.setAlsoKnownAs(orgId, [WEB]);
+      await signer.setAlsoKnownAs(orgId, []);
+
+      let { latestVersion: version, changed: block } = await dids.versionOf(orgId);
+      const sets = new Map<bigint, string[]>();
+      const versions: bigint[] = [];
+      while (block !== 0n) {
+        const at = Number(block);
+        const docs = await dids.queryFilter(dids.filters.DidDocumentSet(orgId), at, at);
+        const lists = await dids.queryFilter(dids.filters.AlsoKnownAsSet(orgId), at, at);
+        const list = lists.find((l) => l.args.version === version);
+        if (list !== undefined) sets.set(version, [...list.args.uris]);
+        versions.unshift(version);
+        [version, block] = [version - 1n, docs.find((l) => l.args.version === version)!.args.previousChange];
+      }
+      let current: string[] = [];
+      const history = versions.map((v) => (current = sets.get(v) ?? current));
+      expect(versions).to.deep.equal([1n, 2n, 3n, 4n, 5n]);
+      expect(history).to.deep.equal([[], URIS, URIS, [WEB], []]);
+    });
+
+    it("takes at most 16 distinct entries of 1 to 512 bytes", async function () {
+      const { dids } = reg;
+      const signer = dids.connect(admin);
+      const sixteen = Array.from({ length: 16 }, (_, i) => `urn:${i}:`.padEnd(512, "x"));
+      await expect(signer.setAlsoKnownAs(orgId, [...sixteen, WEB])).to.be.revertedWithCustomError(dids, "TooManyEntries");
+      await expect(signer.setAlsoKnownAs(orgId, [WEB, ""])).to.be.revertedWithCustomError(dids, "EmptyField");
+      await expect(signer.setAlsoKnownAs(orgId, [WEB, "u".repeat(513)])).to.be.revertedWithCustomError(dids, "FieldTooLarge");
+      await expect(signer.setAlsoKnownAs(orgId, [WEB, "urn:x:1", WEB]))
+        .to.be.revertedWithCustomError(dids, "DuplicateAlsoKnownAs")
+        .withArgs(WEB);
+      expect(await dids.versionOf(orgId).then((v) => v.latestVersion)).to.equal(1n);
+      await signer.setAlsoKnownAs(orgId, sixteen);
+      expect(await dids.alsoKnownAsOf(orgId)).to.deep.equal(sixteen);
+    });
+
+    it("the largest list on a largest document fits the 80M gas budget", async function () {
+      skipUnderCoverage(this);
+      const { dids } = reg;
+      await dids.connect(admin).updateDid(orgId, largestDoc("a"), { gasLimit: 100_000_000n });
+      const list = Array.from({ length: 16 }, (_, i) => `urn:${i}:`.padEnd(512, "x"));
+      const receipt = (await (await dids.connect(admin).setAlsoKnownAs(orgId, list, { gasLimit: 100_000_000n })).wait())!;
+      expect(receipt.gasUsed).to.be.lessThan(80_000_000n);
+      if (process.env.KANON_GAS_LOG) console.log(`      largest alsoKnownAs: ${receipt.gasUsed}`);
+    });
+
+    it("is org admin only", async function () {
+      const { dids, roles } = reg;
+      for (const caller of [member, roles.governance]) {
+        await expect(dids.connect(caller).setAlsoKnownAs(orgId, URIS))
+          .to.be.revertedWithCustomError(dids, "NotOrgAdmin")
+          .withArgs(orgId, caller.address);
+      }
+    });
+
+    it("needs an APPROVED or SUSPENDED org and a PENDING or APPROVED DID, like updateDid", async function () {
+      const { dids, orgs, roles, others } = reg;
+      const signer = dids.connect(admin);
+      const gov = dids.connect(roles.governance);
+      await signer.setAlsoKnownAs(orgId, URIS);
+      await gov.setDidStatus(orgId, Status.APPROVED);
+      await signer.setAlsoKnownAs(orgId, [WEB]);
+      for (const status of [Status.SUSPENDED, Status.ARCHIVED, Status.REVOKED]) {
+        await gov.setDidStatus(orgId, status);
+        await expect(signer.setAlsoKnownAs(orgId, [])).to.be.revertedWithCustomError(dids, "DidNotActive").withArgs(orgId);
+        if (status === Status.SUSPENDED) await gov.setDidStatus(orgId, Status.APPROVED);
+      }
+      expect(await dids.alsoKnownAsOf(orgId)).to.deep.equal([WEB]);
+
+      const other = await registerOrg(reg, others[5]);
+      const otherAdmin = dids.connect(others[5]);
+      await expect(otherAdmin.setAlsoKnownAs(other, URIS)).to.be.revertedWithCustomError(dids, "DidNotFound").withArgs(other);
+      expect(await dids.alsoKnownAsOf(other)).to.deep.equal([]);
+      await otherAdmin.registerDid(other, validDoc());
+      await orgs.connect(roles.governance).setOrgStatus(other, Status.SUSPENDED);
+      await otherAdmin.setAlsoKnownAs(other, URIS);
+      await orgs.connect(roles.governance).setOrgStatus(other, Status.REVOKED);
+      await expect(otherAdmin.setAlsoKnownAs(other, [])).to.be.revertedWithCustomError(dids, "OrgNotApproved").withArgs(other);
+    });
+  });
+
   describe("document history", function () {
     it("DidDocumentSet carries each full document and its version, and previousChange chains back to registerDid", async function () {
       const { dids, roles } = reg;
@@ -600,6 +727,7 @@ describe("KanonDidRegistry", function () {
       const calls = [
         () => dids.connect(admin).registerDid(orgId, validDoc()),
         () => dids.connect(admin).updateDid(orgId, validDoc()),
+        () => dids.connect(admin).setAlsoKnownAs(orgId, []),
         () => dids.connect(roles.governance).setDidStatus(orgId, Status.APPROVED),
         () => dids.connect(roles.governance).setDidApprovalRequired(false),
       ];
@@ -632,6 +760,68 @@ describe("KanonDidRegistry", function () {
       expect(BigInt(await storageAt(reg.dids, at(1)))).to.equal(2n);
       expect(BigInt(await storageAt(reg.dids, at(3)))).to.equal(1n);
       expect(BigInt(await storageAt(reg.dids, at(4)))).to.equal(BigInt(receipt.blockNumber));
+      await reg.dids.connect(admin).setAlsoKnownAs(orgId, ["urn:a:1", "urn:a:2", "urn:a:3"]);
+      expect(BigInt(await storageAt(reg.dids, at(5)))).to.equal(3n);
+    });
+
+    it("an in place upgrade from the build before setAlsoKnownAs keeps every DID, and the setter then works", async function () {
+      const { orgs, roles, others } = reg;
+      const [deployer] = await ethers.getSigners();
+      const factory = await ethers.getContractFactory("KanonDidRegistry");
+      const old = await new ethers.ContractFactory(factory.interface, before.bytecode, deployer).deploy();
+      const init = factory.interface.encodeFunctionData("initialize", [rolesArg(roles), await orgs.getAddress()]);
+      const proxy = await ethers.deployContract("ERC1967Proxy", [await old.getAddress(), init]);
+      const dids = (await ethers.getContractAt("KanonDidRegistry", await proxy.getAddress())) as unknown as KanonDidRegistry;
+      const gov = dids.connect(roles.governance);
+
+      const pending = await registerOrg(reg, others[5]);
+      const revoked = await registerOrg(reg, others[6]);
+      const absent = uuidV4();
+      await dids.connect(admin).registerDid(orgId, validDoc());
+      await dids.connect(admin).updateDid(orgId, { ...validDoc(), services: [svc("web", "LinkedDomains", "https://district.example")] });
+      await gov.setDidStatus(orgId, Status.APPROVED);
+      await dids.connect(others[5]).registerDid(pending, validDoc());
+      await dids.connect(others[6]).registerDid(revoked, validDoc());
+      await gov.setDidStatus(revoked, Status.APPROVED);
+      await gov.setDidStatus(revoked, Status.REVOKED);
+
+      const calls = [
+        ...[orgId, pending, revoked].map((id) => dids.interface.encodeFunctionData("getDid", [id])),
+        ...[orgId, pending, revoked, absent].flatMap((id) => [
+          dids.interface.encodeFunctionData("exists", [id]),
+          dids.interface.encodeFunctionData("versionOf", [id]),
+          dids.interface.encodeFunctionData("stateOf", [id]),
+        ]),
+        dids.interface.encodeFunctionData("didApprovalRequired"),
+        dids.interface.encodeFunctionData("dependencies"),
+        dids.interface.encodeFunctionData("version"),
+      ];
+      const to = await dids.getAddress();
+      const read = (): Promise<string[]> => Promise.all(calls.map((data) => ethers.provider.call({ to, data })));
+      const snapshot = await read();
+      expect(dids.interface.decodeFunctionResult("getDid", snapshot[0])[0].status).to.equal(BigInt(Status.APPROVED));
+      await expect(dids.alsoKnownAsOf(orgId)).to.be.revertedWithoutReason();
+
+      const next = await factory.deploy();
+      await dids.connect(roles.upgrader).upgradeToAndCall(await next.getAddress(), "0x");
+      expect(await read()).to.deep.equal(snapshot);
+      for (const id of [orgId, pending, revoked, absent]) expect(await dids.alsoKnownAsOf(id)).to.deep.equal([]);
+
+      await dids.connect(admin).setAlsoKnownAs(orgId, ["did:web:district.example"]);
+      expect(await dids.alsoKnownAsOf(orgId)).to.deep.equal(["did:web:district.example"]);
+      expect((await dids.versionOf(orgId)).latestVersion).to.equal(3n);
+      await dids.connect(others[5]).updateDid(pending, validDoc());
+      expect((await dids.versionOf(pending)).latestVersion).to.equal(2n);
+      await expect(dids.connect(others[6]).setAlsoKnownAs(revoked, [])).to.be.revertedWithCustomError(dids, "DidNotActive");
+    });
+
+    it("keeps every selector and event topic of the build before setAlsoKnownAs", async function () {
+      const { interface: abi } = reg.dids;
+      const selectors = {
+        registerDid: "0x34abe521", updateDid: "0x4608a998", getDid: "0x359698fe", exists: "0x3ee2bdaf", versionOf: "0xc0b901aa", stateOf: "0x3538c57e", setDidStatus: "0x2e225159",
+      } as const;
+      for (const [name, selector] of Object.entries(selectors)) expect(abi.getFunction(name as keyof typeof selectors).selector).to.equal(selector);
+      expect(abi.getEvent("DidDocumentSet").topicHash).to.equal("0xf2ca7248f171aa47393f58d37e099977ea67f72764a2e371fee5014086ba4f0c");
     });
   });
 });

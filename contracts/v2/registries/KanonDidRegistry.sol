@@ -14,6 +14,7 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
         bool didApprovalRequired;
         mapping(bytes16 => uint64) version;
         mapping(bytes16 => uint64) changed;
+        mapping(bytes16 => string[]) alsoKnownAs;
     }
 
     // keccak256(abi.encode(uint256(keccak256("kanon.v2.KanonDidRegistry")) - 1)) & ~bytes32(uint256(0xff))
@@ -24,6 +25,7 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
     uint256 private constant MAX_PUBLIC_KEY = 4096;
     uint256 private constant MAX_SERVICE_TYPE = 64;
     uint256 private constant MAX_ENDPOINT = 512;
+    uint256 private constant MAX_ALSO_KNOWN_AS = 512;
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -58,16 +60,24 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
 
     function updateDid(bytes16 orgId, DidDocument calldata doc) external whenNotPaused {
         DidStorage storage s = _s();
-        _onlyAdmin(s, orgId);
-        _requireOrgCanRotate(s, orgId);
-        DidRecord storage rec = _existing(s, orgId);
-        if (rec.status != KanonTypes.Status.APPROVED && rec.status != KanonTypes.Status.PENDING) revert DidNotActive(orgId);
+        DidRecord storage rec = _updatable(s, orgId);
 
         _validate(doc);
         _store(rec.doc, doc);
         rec.updatedAt = uint64(block.timestamp);
         emit DidUpdated(orgId);
         _recordVersion(s, orgId, doc);
+    }
+
+    function setAlsoKnownAs(bytes16 orgId, string[] calldata uris) external whenNotPaused {
+        DidStorage storage s = _s();
+        DidRecord storage rec = _updatable(s, orgId);
+
+        _validateAlsoKnownAs(uris);
+        s.alsoKnownAs[orgId] = uris;
+        rec.updatedAt = uint64(block.timestamp);
+        _recordVersion(s, orgId, rec.doc);
+        emit AlsoKnownAsSet(orgId, s.version[orgId], uris);
     }
 
     function setDidStatus(bytes16 orgId, KanonTypes.Status to) external whenNotPaused onlyRole(GOVERNANCE_ROLE) {
@@ -104,6 +114,10 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
     function versionOf(bytes16 orgId) external view returns (uint64 latestVersion, uint64 changed) {
         DidStorage storage s = _s();
         return (s.version[orgId], s.changed[orgId]);
+    }
+
+    function alsoKnownAsOf(bytes16 orgId) external view returns (string[] memory) {
+        return _s().alsoKnownAs[orgId];
     }
 
     function dependencies() external view returns (address orgs) {
@@ -155,6 +169,20 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
             uint256 endpointLen = bytes(svc.endpoint).length;
             if (typeLen == 0 || endpointLen == 0) revert EmptyField();
             if (typeLen > MAX_SERVICE_TYPE || endpointLen > MAX_ENDPOINT) revert FieldTooLarge();
+        }
+    }
+
+    function _validateAlsoKnownAs(string[] calldata uris) private pure {
+        if (uris.length > MAX_ENTRIES) revert TooManyEntries();
+        bytes32[] memory hashes = new bytes32[](uris.length);
+        for (uint256 i = 0; i < uris.length; ++i) {
+            uint256 len = bytes(uris[i]).length;
+            if (len == 0) revert EmptyField();
+            if (len > MAX_ALSO_KNOWN_AS) revert FieldTooLarge();
+            hashes[i] = keccak256(bytes(uris[i]));
+            for (uint256 j = 0; j < i; ++j) {
+                if (hashes[j] == hashes[i]) revert DuplicateAlsoKnownAs(uris[i]);
+            }
         }
     }
 
@@ -225,7 +253,7 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
     }
 
     /// ERC-1056 style history in logs, walked back from changed through each event's previousChange.
-    function _recordVersion(DidStorage storage s, bytes16 orgId, DidDocument calldata doc) private {
+    function _recordVersion(DidStorage storage s, bytes16 orgId, DidDocument memory doc) private {
         uint64 next = s.version[orgId] + 1;
         emit DidDocumentSet(orgId, next, s.changed[orgId], doc);
         s.version[orgId] = next;
@@ -244,6 +272,13 @@ contract KanonDidRegistry is KanonRegistryBase, IKanonDidRegistry {
     function _requireOrgCanRotate(DidStorage storage s, bytes16 orgId) private view {
         KanonTypes.Status status = s.orgs.statusOf(orgId);
         if (status != KanonTypes.Status.APPROVED && status != KanonTypes.Status.SUSPENDED) revert OrgNotApproved(orgId);
+    }
+
+    function _updatable(DidStorage storage s, bytes16 orgId) private view returns (DidRecord storage rec) {
+        _onlyAdmin(s, orgId);
+        _requireOrgCanRotate(s, orgId);
+        rec = _existing(s, orgId);
+        if (rec.status != KanonTypes.Status.APPROVED && rec.status != KanonTypes.Status.PENDING) revert DidNotActive(orgId);
     }
 
     function _existing(DidStorage storage s, bytes16 orgId) private view returns (DidRecord storage rec) {

@@ -33,7 +33,9 @@ Binding behaviour for every v2 client: the sdk (`@ajna-inc/kanon-sdk/v2`), credo
     - `Multikey`: `publicKeyMultibase` = utf8(publicKey) as stored.
     - The contract caps a `JsonWebKey2020` or `Multikey` `publicKey` at 4096 bytes, enough for an ML-DSA-87 key in either encoding. A document holds at most 16 verification methods and 16 services, and the largest one fits one transaction (about 59M gas with its `DidDocumentSet` event).
   - Relationship arrays reference `<did>#<fragment>`.
-  - `service[i]`: `id` `<did>#<fragment>`, `type` serviceType, `serviceEndpoint` endpoint.
+  - `service[i]`: `id` `<did>#<fragment>`, `type` serviceType, `serviceEndpoint` endpoint. Writers refuse an endpoint that is not an absolute RFC 3986 URI (DID Core 5.4). The contract checks only its length.
+  - `alsoKnownAs`: the list from `alsoKnownAsOf(orgId)`, in stored order. Left out when it is empty. See "alsoKnownAs" below.
+- Read `getDid`, `versionOf`, `stateOf` and `alsoKnownAsOf` at one block number, so the document and its `versionId` belong together.
 - `didDocumentMetadata`:
   - `deactivated`: true when the DID status is ARCHIVED or REVOKED.
   - `created`, `updated`: ISO 8601 from the record.
@@ -42,9 +44,19 @@ Binding behaviour for every v2 client: the sdk (`@ajna-inc/kanon-sdk/v2`), credo
 
 ### DID document history
 
-- `registerDid` and `updateDid` emit `DidDocumentSet(bytes16 indexed orgId, uint64 version, uint64 previousChange, DidDocument doc)` with the full document as stored. `version` is 1 for `registerDid` and goes up by one on every `updateDid`. `previousChange` is the block number of the `DidDocumentSet` before it, 0 for the first. `setDidStatus` never emits it. `DidRegistered` and `DidUpdated` are still emitted, and `getDid` and `DidRecord` are unchanged.
+- `registerDid`, `updateDid` and `setAlsoKnownAs` emit `DidDocumentSet(bytes16 indexed orgId, uint64 version, uint64 previousChange, DidDocument doc)` with the full document as stored. `version` is 1 for `registerDid` and goes up by one on every `updateDid` and `setAlsoKnownAs`. `previousChange` is the block number of the `DidDocumentSet` before it, 0 for the first. `setDidStatus` never emits it. `DidRegistered` and `DidUpdated` are still emitted, and `getDid` and `DidRecord` are unchanged.
 - `versionOf(orgId)` returns `(latestVersion, changed)`: the latest version and the block number of its `DidDocumentSet` (`changed`, as in ERC-1056), `(0, 0)` before `registerDid`.
 - To rebuild older documents from logs (ERC-1056 style, works on pruned nodes that keep logs): read `versionOf`, then start at block `changed` and look for version `latestVersion`: fetch the `DidDocumentSet` logs for `orgId` in that block and take the one with that `version` (one block can hold several). Then follow its `previousChange` and look for `version - 1` there, until `previousChange` is 0.
+- `DidDocumentSet` does not carry `alsoKnownAs`. The list of version N is in the `AlsoKnownAsSet` with the highest `version` at or below N, and is empty when there is none. That event is in the same transaction as the `DidDocumentSet` of its version, so the walk above finds it in the same block.
+
+### alsoKnownAs
+
+- `setAlsoKnownAs(bytes16 orgId, string[] uris)` replaces the whole list, and an empty list clears it. Same rules as `updateDid`: org admin only, org `APPROVED` or `SUSPENDED`, DID `PENDING` or `APPROVED`, not paused. `updateDid` and `setDidStatus` leave the list alone.
+- At most 16 entries of 1 to 512 bytes, no duplicates (`TooManyEntries`, `EmptyField`, `FieldTooLarge`, `DuplicateAlsoKnownAs(string uri)`).
+- It is a new document version: it sets `updatedAt`, raises `versionOf`, and emits `DidDocumentSet` with the stored document and then `AlsoKnownAsSet(bytes16 indexed orgId, uint64 version, string[] uris)`. It does not emit `DidUpdated`.
+- Writers refuse an entry that is not an absolute RFC 3986 URI. The contract does not check this.
+- `alsoKnownAsOf(bytes16 orgId)` has no revert of its own and returns an empty list when nothing is set. A registry from before this function reverts with empty data. So a client treats the list as empty only when the node reports an execution revert with empty data for this call and `getDid` succeeded at the same block on the same endpoint. A timeout, a transport error, any other JSON-RPC error, a revert with data or a result that does not decode is `internalError`. The empty revert rule only holds when the call has enough gas (1M or more covers the largest list), so clients must not set a lower gas.
+- One side alone proves nothing. A reader treats a `did:web` and a `did:kanon` as the same organization only when it has resolved both and each document lists the other. Governance does not check the list. The link never merges keys: a credential is verified only against the document of its own issuer DID.
 
 ### DID status and registrar (pending Dave)
 

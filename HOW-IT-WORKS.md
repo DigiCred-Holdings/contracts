@@ -60,6 +60,18 @@ issued Mode B proof.
 
 ---
 
+## Kanon v2: linking a did:kanon to a did:web
+
+The rest of this page is about v1. In v2 the org admin can publish other
+names of the org in its DID document with `setAlsoKnownAs` on
+`KanonDidRegistry`, for example `did:web:district.example`. Resolvers
+return the list as `alsoKnownAs`. Each change is a new version of the
+document, with an `AlsoKnownAsSet` event. A `did:web` and a `did:kanon`
+count as the same organization only when each document names the other.
+The rules are in `docs/v2/CLIENT-SPEC.md`.
+
+---
+
 ## The roles
 
 - **Issuer organisation** — a registered org with one or more member
