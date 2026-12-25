@@ -481,6 +481,29 @@ describe("KanonDidRegistry", function () {
       expect(await dids.alsoKnownAsOf(orgId)).to.deep.equal(sixteen);
     });
 
+    it("a shorter list leaves nothing of the longer one in storage", async function () {
+      const { dids } = reg;
+      const hash = (types: string[], values: (string | bigint)[]): bigint =>
+        BigInt(ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(types, values)));
+      const field = BigInt(erc7201Slot("kanon.v2.KanonDidRegistry")) + 5n;
+      const list = hash(["uint256"], [hash(["bytes16", "uint256"], [orgId, field])]);
+      const used = async (): Promise<number> => {
+        const slots = Array.from({ length: 16 }, (_, i) => list + BigInt(i)).flatMap((s) => [
+          s,
+          ...Array.from({ length: 16 }, (_, j) => hash(["uint256"], [s]) + BigInt(j)),
+        ]);
+        const words = await Promise.all(slots.map((s) => storageAt(dids, ethers.toBeHex(s, 32))));
+        return words.filter((w) => BigInt(w) !== 0n).length;
+      };
+      const longest = Array.from({ length: 16 }, (_, i) => `urn:${i}:`.padEnd(512, "x"));
+      for (const [uris, left] of [[["urn:a"], 1], [[], 0]] as const) {
+        await dids.connect(admin).setAlsoKnownAs(orgId, longest);
+        expect(await used()).to.equal(16 * 17);
+        await dids.connect(admin).setAlsoKnownAs(orgId, [...uris]);
+        expect(await used()).to.equal(left);
+      }
+    });
+
     it("the largest list on a largest document fits the 80M gas budget", async function () {
       skipUnderCoverage(this);
       const { dids } = reg;
